@@ -19,7 +19,7 @@ def sample_manifest(tmp_path):
         "splinePenaltyMuR": 100.0,
         "baselineCorrectionParams": {
             "method": "morphological_opening",
-            "structuringElementSize": 25
+            "structuringElementSize": 65
         },
         "teAnchorGridEv": [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.5, 1.7, 2.0],
         "neAnchorGridCm3": [1.0e16, 5.0e16, 1.0e17, 5.0e17],
@@ -353,6 +353,121 @@ def test_engine_debug_json_dumps_per_family(tmp_path):
     assert (family_dir / "rois_Steel.json").exists()
     assert (family_dir / "solver_trace_Steel.json").exists()
     assert (family_dir / "fit_comparison_469.json").exists()
+
+
+def test_single_family_refit_freezes_global_response_and_refit_flag_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SH-02: targetMaterialFamily refit freezes existing spectralResponse unless refitGlobalResponse is set."""
+    import scripts.gpu_calibration_engine as gce
+    from scripts.roi_catalogue import RoiWindow
+
+    n_ch = 40
+    det_wl = np.linspace(380.0, 580.0, n_ch)
+    peaks = [8, 16, 24, 32]
+
+    def _make_mat(name: str, comp: dict) -> dict:
+        spec = np.full(n_ch, 100.0, dtype=np.float64)
+        spec[:4] = 10.0
+        for p in peaks:
+            spec[p] += 5000.0
+        mcsv = tmp_path / f"{name}_pt1.csv"
+        pd.DataFrame(np.tile(spec, (10, 1)), columns=[f"{w:.3f}" for w in det_wl]).to_csv(mcsv, index=False)
+        nist_paths = {}
+        for te in [0.8, 1.0]:
+            for ne in [1.0e17]:
+                ncsv = tmp_path / f"{name}_Te{te}_Ne{ne:.1E}.csv"
+                s = np.zeros(n_ch, dtype=np.float64)
+                for p in peaks:
+                    s[p] = 2000.0 * te
+                pd.DataFrame({"Wavelength (nm)": det_wl, "Sum(calc)": s}).to_csv(ncsv, index=False)
+                nist_paths[f"{te}_{ne:.1E}"] = str(ncsv)
+        return {
+            "materialName": name,
+            "composition": comp,
+            "measuredCsvPaths": [str(mcsv)],
+            "nistGridCsvPaths": nist_paths,
+        }
+
+    fake_lines = pd.DataFrame(
+        {
+            "element": ["Fe"] * len(peaks),
+            "wavelength_nm": [float(det_wl[p]) for p in peaks],
+            "Aki": [1e7] * len(peaks),
+            "Ek_eV": [4.0] * len(peaks),
+            "g_k": [5.0] * len(peaks),
+            "accuracy": ["B"] * len(peaks),
+        }
+    )
+    monkeypatch.setattr(gce, "build_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(gce, "load_lines", lambda *a, **kw: fake_lines.copy())
+
+    import roi_catalogue
+
+    fake_rois = [
+        RoiWindow(
+            roi_id=f"ROI_{i}",
+            min_nm=float(det_wl[p - 1]),
+            max_nm=float(det_wl[p + 1]),
+            channel_indices=[p - 1, p, p + 1],
+            sub_bins=[[p - 1, p, p + 1]],
+            dominant_element="Fe",
+            used_in_response_fit=True,
+            self_absorption_prone=False,
+        )
+        for i, p in enumerate(peaks)
+    ]
+    monkeypatch.setattr(roi_catalogue, "build_catalogue", lambda *a, **kw: fake_rois)
+
+    out_profile = tmp_path / "instrument_profile.json"
+    out_rois = tmp_path / "regionsOfInterest.json"
+    frozen_resp = np.linspace(0.65, 1.45, n_ch).round(6).tolist()
+    out_profile.write_text(
+        json.dumps(
+            {
+                "schemaVersion": "1.0.0",
+                "emissionScale": "absolute",
+                "wavelengths": [round(float(w), 4) for w in det_wl],
+                "spectralResponse": frozen_resp,
+                "materialFamilyProfiles": {
+                    "Bronze": {"materialFamily": "Bronze", "scaleFactor": 0.05, "plasmaZones": []}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manifest_base = {
+        "targetMaterialFamily": "Steel",
+        "outputProfilePath": str(out_profile),
+        "outputRoisPath": str(out_rois),
+        "debugOutputDir": str(tmp_path / "debug"),
+        "discardLeadingShots": 2,
+        "numZones": 2,
+        "teAnchorGridEv": [0.8, 1.0],
+        "neAnchorGridCm3": [1.0e17],
+        "materialFamilies": {
+            "Steel": [_make_mat("ST1", {"Fe": 90.0, "Cr": 10.0})],
+            "Bronze": [_make_mat("BR1", {"Cu": 90.0, "Sn": 10.0})],
+        },
+    }
+    mpath = tmp_path / "manifest_frozen.json"
+    mpath.write_text(json.dumps(manifest_base), encoding="utf-8")
+
+    gce.GpuLibsCalibrationEngine(str(mpath)).run()
+    prof_frozen = json.loads(out_profile.read_text(encoding="utf-8"))
+    assert prof_frozen["spectralResponse"] == frozen_resp, "Single-family refit must freeze existing spectralResponse"
+    assert "Bronze" in prof_frozen["materialFamilyProfiles"]
+    assert "Steel" in prof_frozen["materialFamilyProfiles"]
+
+    # Now explicitly allow global response refit via manifest flag
+    manifest_refit = dict(manifest_base, refitGlobalResponse=True)
+    mpath_refit = tmp_path / "manifest_refit.json"
+    mpath_refit.write_text(json.dumps(manifest_refit), encoding="utf-8")
+    gce.GpuLibsCalibrationEngine(str(mpath_refit)).run()
+    prof_refit = json.loads(out_profile.read_text(encoding="utf-8"))
+    assert prof_refit["spectralResponse"] != frozen_resp, "refitGlobalResponse=True must refit global spectralResponse"
+
 
 
 

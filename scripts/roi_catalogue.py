@@ -48,6 +48,7 @@ DEFAULT_LINES_PER_ELEMENT: int = 6
 DEFAULT_PRONE_EI_EV: float = 2.0
 DEFAULT_PRONE_ELEMENT_WT_THRESHOLD: float = 5.0
 DEFAULT_MIN_CERTIFIED_WT: float = 0.05
+DEFAULT_MIN_RESPONSE_WT: float = 0.10
 DEFAULT_MAX_UNC: float = 0.25
 DEFAULT_MIN_LINE_RATIO: float = 1e-4
 DEFAULT_MIN_WINDOW_LINE_FRACTION: float = 0.10
@@ -218,6 +219,7 @@ def build_catalogue(
     min_line_spacing_nm: float = DEFAULT_MIN_LINE_SPACING_NM,
     prone_flux_fraction_merged: float = DEFAULT_PRONE_FLUX_FRACTION_MERGED,
     mask_windows_nm: Optional[List[Tuple[float, float]]] = None,
+    min_response_wt: float = DEFAULT_MIN_RESPONSE_WT,
 ) -> List[RoiWindow]:
     """Build the composition-informed ROI catalogue for a material family (R5)."""
     det_wl = np.asarray(detector_wavelengths, dtype=np.float64)
@@ -301,9 +303,15 @@ def build_catalogue(
         if max_win_flux > 0 and (w_flux < min_window_model_detectability * max_win_flux):
             continue
 
-        # Line LTE significance: >= 1e-4 of max candidate
+        # Line LTE significance: >= 1e-4 of max candidate (relaxed by 10x for thin non-resonance
+        # lines of major elements >= prone_element_wt_threshold so resonance peaks do not starve them)
+        el = str(row["element"])
+        is_major_thin = (elem_max_wt.get(el, 0.0) >= prone_element_wt_threshold) and (
+            float(row["Ei_eV"]) > prone_ei_ev
+        )
         line_st = float(row["weighted_st"])
-        if line_st < min_line_ratio * max_weighted_st:
+        eff_min_ratio = 0.1 * min_line_ratio if is_major_thin else min_line_ratio
+        if line_st < eff_min_ratio * max_weighted_st:
             continue
 
         # Line fraction: >= 10% of model lines inside its window
@@ -377,13 +385,31 @@ def build_catalogue(
     # 3. Selection: Thin set and Element coverage
     selected_indices: Set[int] = set()
 
-    # Thin set selection per 25 nm band
+    def _is_window_thin_clean(wl_val: float) -> bool:
+        in_local = df_det[
+            (df_det["wl_nm"] >= wl_val - roi_half_width_nm)
+            & (df_det["wl_nm"] <= wl_val + roi_half_width_nm)
+        ]
+        local_prone = in_local[in_local["is_prone"]]
+        if local_prone.empty:
+            return True
+        total_st_loc = float(in_local["weighted_st"].sum())
+        prone_st_loc = float(local_prone["weighted_st"].sum())
+        return total_st_loc > 0.0 and (prone_st_loc / total_st_loc <= prone_flux_fraction_merged)
+
+    df_det["thin_clean"] = df_det["wl_nm"].map(_is_window_thin_clean)
+
+    # Thin set selection per 25 nm band, excluding trace elements (< min_response_wt) when non-trace exist
     df_thin = df_det[~df_det["is_prone"]].copy()
-    if not df_thin.empty:
+    df_thin_resp = df_thin[
+        df_thin["element"].map(lambda e: elem_max_wt.get(e, 0.0) >= min_response_wt)
+    ].copy()
+    df_strat = df_thin_resp if not df_thin_resp.empty else df_thin
+    if not df_strat.empty:
         band_starts = np.arange(lit_range[0], lit_range[1], 25.0)
         for b_lo in band_starts:
             b_hi = b_lo + 25.0
-            in_band = df_thin[(df_thin["wl_nm"] >= b_lo) & (df_thin["wl_nm"] < b_hi)]
+            in_band = df_strat[(df_strat["wl_nm"] >= b_lo) & (df_strat["wl_nm"] < b_hi)]
             if in_band.empty:
                 continue
 
@@ -399,14 +425,29 @@ def build_catalogue(
             ]
             for t_df in terciles:
                 if not t_df.empty:
-                    top_t = t_df.sort_values(by="weighted_st", ascending=False).head(lines_per_tercile)
+                    top_t = t_df.sort_values(
+                        by=["thin_clean", "weighted_st"], ascending=[False, False]
+                    ).head(lines_per_tercile)
                     selected_indices.update(top_t["idx"].tolist())
 
-    # Element coverage: up to lines_per_element per certified element (spacing >= min_line_spacing_nm)
-    for el in certified_elements:
-        el_cands = df_det[df_det["element"] == el].sort_values(by="weighted_st", ascending=False)
-        if el_cands.empty:
+    # Element coverage: prioritize non-trace elements and thin non-resonance lines before prone lines
+    ordered_elements = sorted(
+        certified_elements,
+        key=lambda e: (elem_max_wt.get(e, 0.0) < min_response_wt, -elem_max_wt.get(e, 0.0), e),
+    )
+    selected_thin_wls: List[float] = [
+        float(df_det.loc[df_det["idx"] == i, "wl_nm"].iloc[0])
+        for i in selected_indices
+        if not bool(df_det.loc[df_det["idx"] == i, "is_prone"].iloc[0])
+    ]
+
+    for el in ordered_elements:
+        el_all = df_det[df_det["element"] == el]
+        if el_all.empty:
             continue
+
+        is_trace_el = elem_max_wt.get(el, 0.0) < min_response_wt
+        el_limit = min(2, lines_per_element) if is_trace_el else lines_per_element
 
         selected_for_el: List[float] = [
             float(df_det.loc[df_det["idx"] == i, "wl_nm"].iloc[0])
@@ -414,20 +455,39 @@ def build_catalogue(
             if df_det.loc[df_det["idx"] == i, "element"].iloc[0] == el
         ]
 
-        for _, row in el_cands.iterrows():
-            if len(selected_for_el) >= lines_per_element:
+        # Pass 1: thin non-resonance lines (clean windows first, then by weighted_st)
+        el_thin = el_all[~el_all["is_prone"]].sort_values(
+            by=["thin_clean", "weighted_st"], ascending=[False, False]
+        )
+        for _, row in el_thin.iterrows():
+            if len(selected_for_el) >= el_limit:
                 break
             line_wl = float(row["wl_nm"])
             cand_idx = int(row["idx"])
             if cand_idx in selected_indices:
                 continue
-
-            # Check min line spacing
             if any(abs(line_wl - sel_wl) < min_line_spacing_nm for sel_wl in selected_for_el):
                 continue
-
             selected_indices.add(cand_idx)
             selected_for_el.append(line_wl)
+            selected_thin_wls.append(line_wl)
+
+        # Pass 2: prone lines only for remaining slots, avoiding overlap with selected thin ROIs
+        if len(selected_for_el) < el_limit and (not is_trace_el or not selected_for_el):
+            el_prone = el_all[el_all["is_prone"]].sort_values(by="weighted_st", ascending=False)
+            for _, row in el_prone.iterrows():
+                if len(selected_for_el) >= el_limit:
+                    break
+                line_wl = float(row["wl_nm"])
+                cand_idx = int(row["idx"])
+                if cand_idx in selected_indices:
+                    continue
+                if any(abs(line_wl - sel_wl) < min_line_spacing_nm for sel_wl in selected_for_el):
+                    continue
+                if any(abs(line_wl - t_wl) <= 2.0 * roi_half_width_nm for t_wl in selected_thin_wls):
+                    continue
+                selected_indices.add(cand_idx)
+                selected_for_el.append(line_wl)
 
     if not selected_indices:
         return []
@@ -476,11 +536,17 @@ def build_catalogue(
             else:
                 is_window_prone = True
 
-        used_in_response = not is_window_prone
-
         # Dominant element
         elem_st = in_win.groupby("element")["weighted_st"].sum()
         dom_elem = str(elem_st.idxmax()) if not elem_st.empty else in_win.iloc[0]["element"]
+
+        # Trace elements (< min_response_wt) must not dominate global R(lambda) weights
+        non_trace_thin = in_win[
+            (~in_win["is_prone"])
+            & (in_win["element"].map(lambda e: elem_max_wt.get(e, 0.0) >= min_response_wt))
+        ]
+        is_trace_dominated = (elem_max_wt.get(dom_elem, 0.0) < min_response_wt) or non_trace_thin.empty
+        used_in_response = (not is_window_prone) and (not is_trace_dominated)
 
         center_wl = 0.5 * (w_lo + w_hi)
         roi_id = f"ROI_{roi_idx:03d}_{dom_elem}_{int(round(center_wl))}"
@@ -498,6 +564,12 @@ def build_catalogue(
             dominant_element=dom_elem,
             model_lines=model_lines_list,
         ))
+
+    # Safety fallback if only trace (< min_response_wt) thin ROIs exist
+    if rois and not any(r.used_in_response_fit for r in rois):
+        for r in rois:
+            if not r.self_absorption_prone:
+                r.used_in_response_fit = True
 
     return rois
 

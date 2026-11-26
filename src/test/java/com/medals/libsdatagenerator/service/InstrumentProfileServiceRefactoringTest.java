@@ -83,7 +83,7 @@ public class InstrumentProfileServiceRefactoringTest {
         BaselineCorrectionParams baselineParams = (BaselineCorrectionParams) manifest.get("baselineCorrectionParams");
         assertNotNull(baselineParams);
         assertEquals("morphological_opening", baselineParams.getMethod());
-        assertEquals(25, baselineParams.getStructuringElementSize());
-        assertEquals(25, InstrumentProfileService.DEFAULT_MORPHOLOGICAL_STRUCT_SIZE);
+        assertEquals(65, baselineParams.getStructuringElementSize());
+        assertEquals(65, InstrumentProfileService.DEFAULT_MORPHOLOGICAL_STRUCT_SIZE);
     }
 }

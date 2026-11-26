@@ -25,6 +25,9 @@ public class MaterialFamilyProfile implements JsonModel {
     @JsonProperty("scaleFactor")
     private double scaleFactor;
 
+    @JsonProperty("materialScaleFactors")
+    private Map<String, Double> materialScaleFactors = new HashMap<>();
+
     @JsonProperty("resolution")
     private long resolution;
 
@@ -38,6 +41,7 @@ public class MaterialFamilyProfile implements JsonModel {
         this.materialFamilyName = materialFamilyName;
         this.plasmaZones = plasmaZones != null ? plasmaZones : new ArrayList<>();
         this.calibrationStats = calibrationStats;
+        this.materialScaleFactors = new HashMap<>();
     }
 
     public MaterialFamilyProfile(String materialFamilyName) {
@@ -45,6 +49,7 @@ public class MaterialFamilyProfile implements JsonModel {
         this.plasmaZones = new ArrayList<>();
         this.calibrationStats = new CalibrationStats(0, 0);
         this.scaleFactor = 1.0;
+        this.materialScaleFactors = new HashMap<>();
         this.validationHoldoutCsvs = new HashMap<>();
     }
 
@@ -70,6 +75,14 @@ public class MaterialFamilyProfile implements JsonModel {
 
     public void setScaleFactor(double scaleFactor) {
         this.scaleFactor = scaleFactor;
+    }
+
+    public Map<String, Double> getMaterialScaleFactors() {
+        return materialScaleFactors;
+    }
+
+    public void setMaterialScaleFactors(Map<String, Double> materialScaleFactors) {
+        this.materialScaleFactors = materialScaleFactors != null ? materialScaleFactors : new HashMap<>();
     }
 
     public long getResolution() {
@@ -126,6 +139,17 @@ public class MaterialFamilyProfile implements JsonModel {
         JSONObject json = new JSONObject();
         json.put("materialFamily", materialFamilyName);
         json.put("scaleFactor", scaleFactor);
+        if (materialScaleFactors != null && !materialScaleFactors.isEmpty()) {
+            JSONObject scaleFactorsJson = new JSONObject();
+            for (Map.Entry<String, Double> entry : materialScaleFactors.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null && Double.isFinite(entry.getValue())) {
+                    scaleFactorsJson.put(entry.getKey(), entry.getValue());
+                }
+            }
+            if (!scaleFactorsJson.isEmpty()) {
+                json.put("materialScaleFactors", scaleFactorsJson);
+            }
+        }
         json.put("resolution", resolution);
         JSONArray zonesArray = new JSONArray();
         if (plasmaZones != null) {
@@ -156,6 +180,16 @@ public class MaterialFamilyProfile implements JsonModel {
         if (json == null) return;
         this.materialFamilyName = json.optString("materialFamily", "");
         this.scaleFactor = json.optDouble("scaleFactor");
+        this.materialScaleFactors = new HashMap<>();
+        JSONObject scaleFactorsJson = json.optJSONObject("materialScaleFactors");
+        if (scaleFactorsJson != null) {
+            for (String key : scaleFactorsJson.keySet()) {
+                double val = scaleFactorsJson.optDouble(key, Double.NaN);
+                if (Double.isFinite(val)) {
+                    this.materialScaleFactors.put(key, val);
+                }
+            }
+        }
         this.resolution = json.optLong("resolution");
         this.plasmaZones = new ArrayList<>();
         JSONArray zonesArray = json.optJSONArray("plasmaZones");

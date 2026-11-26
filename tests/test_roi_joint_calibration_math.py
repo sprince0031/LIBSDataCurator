@@ -105,7 +105,7 @@ def test_conditioned_material_exposes_preprocessed_point_means_and_num_steady_sh
     assert cond.num_steady_shots == 32
     assert set(cond.preprocessed_point_means.keys()) == set(cond.point_means.keys())
     for pt_name, raw_pt in cond.point_means.items():
-        expected_pre = apply_morphological_baseline(raw_pt, se_size=25)
+        expected_pre = apply_morphological_baseline(raw_pt, se_size=65)
         np.testing.assert_allclose(cond.preprocessed_point_means[pt_name], expected_pre, atol=1e-12)
         assert np.all(cond.preprocessed_point_means[pt_name] >= 0.0)
 
@@ -927,16 +927,16 @@ def test_compute_family_calibration_stats_masks_saturated_channels(tmp_path: Pat
 
 
 def test_structuring_element_alignment_and_manifest_resolution(tmp_path: Path) -> None:
-    """H3: Default SE=25 without 55 floor, and condition_material checks baselineCorrectionParams first."""
+    """H3: Default SE=65 without 55 floor, and condition_material checks baselineCorrectionParams first."""
     import json
     import scripts.gpu_calibration_engine as gce
     from scripts.measured_conditioning import apply_morphological_baseline, condition_material
 
-    assert gce.DEFAULT_MORPHOLOGICAL_STRUCT_SIZE == 25
+    assert gce.DEFAULT_MORPHOLOGICAL_STRUCT_SIZE == 65
 
     mpath_def = tmp_path / "m_def.json"
     mpath_def.write_text(json.dumps({}), encoding="utf-8")
-    assert gce.GpuLibsCalibrationEngine(str(mpath_def)).struct_size == 25
+    assert gce.GpuLibsCalibrationEngine(str(mpath_def)).struct_size == 65
 
     mpath_small = tmp_path / "m_small.json"
     mpath_small.write_text(
@@ -1466,6 +1466,166 @@ def test_evaluate_diagnostics_te_grid_edge_uses_modeled_emission_when_dictionary
     )
     # Unweighted would be 200/2000 = 10% (>5%), but R-weighted modeled emission is 20/9020 = 0.22% (<5%)
     assert not any("TE_GRID_EDGE" in f for f in diag_r["flags"])
+
+
+def test_run_joint_solver_monotone_phi_and_interior_te_prior() -> None:
+    """SH-02 & SH-03: run_joint_solver maintains monotone objective_phi and discourages Te edge collapse."""
+    from scripts.measured_conditioning import ConditionedMaterial
+    from scripts.roi_catalogue import RoiWindow
+    from scripts.roi_joint_calibration import (
+        build_te_interior_reg_multipliers,
+        run_joint_solver,
+        solve_block_a,
+    )
+
+    # 1. Interior Te prior breaks collinear ties away from extreme edges 0.5 and 2.0
+    te_grid = [0.5, 0.8, 1.2, 2.0]
+    ne_grid = [1.0e17]
+    mults = build_te_interior_reg_multipliers(te_grid, ne_grid, 4)
+    assert mults is not None
+    assert mults[0] > 1.0 and mults[3] > 1.0
+    assert mults[1] == 1.0 and mults[2] == 1.0
+
+    # Construct an exact interior signal (column 1, Te=0.8) that is nearly spanned by edges (0, 3)
+    A = np.array(
+        [
+            [100.0, 100.0, 80.0, 60.0],
+            [200.0, 200.0, 160.0, 120.0],
+            [150.0, 150.0, 120.0, 90.0],
+            [300.0, 300.0, 240.0, 180.0],
+        ],
+        dtype=np.float64,
+    )
+    y = A[:, 1] * 2.0
+    sig = np.ones(4, dtype=np.float64)
+    w_prior = solve_block_a(A, y, sig, l2_reg=0.02, state_reg_multipliers=mults)
+    assert w_prior[1] > w_prior[0] and w_prior[1] > w_prior[3]
+
+    # 2. Monotone history_phi with unmodeled outlier and tilted response
+    n_ch = 80
+    det_wl = np.linspace(380.0, 740.0, n_ch)
+    D = np.zeros((n_ch, 4), dtype=np.float64)
+    rois = []
+    centers = [10, 22, 34, 46, 58, 70]
+    for i, c in enumerate(centers):
+        D[c - 1 : c + 2, 1] = 800.0 + i * 50.0
+        D[c - 1 : c + 2, 2] = 600.0 + (5 - i) * 60.0
+        rois.append(
+            RoiWindow(
+                roi_id=f"R{i}",
+                min_nm=float(det_wl[c - 1]),
+                max_nm=float(det_wl[c + 1]),
+                channel_indices=[c - 1, c, c + 1],
+                sub_bins=[[c - 1, c, c + 1]],
+                dominant_element="Fe",
+                used_in_response_fit=True,
+                self_absorption_prone=False,
+            )
+        )
+    true_r = np.exp(0.4 * (det_wl - 560.0) / 180.0)
+    y_clean = (1.5 * D[:, 1] + 0.5 * D[:, 2]) * true_r
+    y_clean[33:36] *= 4.0  # outlier bin
+    cond = ConditionedMaterial(
+        wavelengths=det_wl,
+        mean_spectrum=y_clean,
+        preprocessed_mean=y_clean,
+        sigma_mean=np.full(n_ch, 5.0),
+        valid_mask=np.ones(n_ch, dtype=bool),
+        lit_mask=np.ones(n_ch, dtype=bool),
+        dark_level=0.0,
+        point_means={"p1": y_clean},
+        discarded_shots_per_point={"p1": 0},
+        preprocessed_point_means={"p1": y_clean},
+        num_steady_shots=10,
+    )
+    res = run_joint_solver(
+        rois=rois,
+        dictionary={"M1": D},
+        conditioned={"M1": cond},
+        detector_wavelengths=det_wl,
+        material_families={"M1": "Steel"},
+        te_grid=te_grid,
+        ne_grid=ne_grid,
+        composition_scale_verified=True,
+    )
+    assert len(res.history_phi) >= 2
+    for t in range(len(res.history_phi) - 1):
+        assert res.history_phi[t + 1] <= res.history_phi[t] + 1e-6, (
+            f"Non-monotone phi at step {t}: {res.history_phi[t]} -> {res.history_phi[t + 1]}"
+        )
+
+
+def test_reduce_zones_zeroes_subthreshold_weights_strictly() -> None:
+    """SH-03: reduce_zones_to_num_zones must zero out all weights <= 1e-6 so active count <= num_zones."""
+    from scripts.roi_joint_calibration import reduce_zones_to_num_zones
+
+    rng = np.random.default_rng(11)
+    A = rng.uniform(50.0, 500.0, size=(12, 4))
+    w_init = np.array([0.0, 12.0, 5e-7, 4.0], dtype=np.float64)  # 2 large + 1 sub-threshold (<= 1e-6)
+    y = A[:, 1] * 12.0 + A[:, 3] * 4.0
+    sub_data = [{"A_row": A[b], "Y": float(y[b]), "sigma": 1.0, "is_prone": False} for b in range(12)]
+
+    w_red, _ = reduce_zones_to_num_zones(w_init, sub_data, num_zones=2)
+    assert np.sum(w_red > 0.0) <= 2, f"Sub-threshold leak detected: {w_red}"
+    assert w_red[2] == 0.0
+
+
+def test_scan_absorption_activates_k_with_scale_compensated_joint_refit() -> None:
+    """SH-03: scan_absorption activates k > 0 on resonance-heavy families via joint (V_hot, V_cool) refit across prone + thin sub-bins."""
+    from scripts.forward_model import (
+        PlasmaZoneSpec,
+        apply_multi_zone_rte,
+        apply_response_and_scale,
+    )
+    from scripts.roi_joint_calibration import scan_absorption
+
+    rng = np.random.default_rng(515)
+    n_ch = 80
+    resp = np.ones(n_ch, dtype=np.float64)
+    sub_bins = [list(range(i, i + 4)) for i in range(0, 64, 4)]  # 16 sub-bins: 12 thin + 4 prone
+    prone_mask = [b >= 12 for b in range(len(sub_bins))]
+
+    D = np.zeros((n_ch, 2), dtype=np.float64)
+    # Thin sub-bins (0..11): weak in cool zone, strong in hot zone
+    for b in range(12):
+        sb = sub_bins[b]
+        D[sb[1], 1] = rng.uniform(1200.0, 2500.0)
+        D[sb[1], 0] = rng.uniform(40.0, 120.0)
+    # Prone resonance sub-bins (12..15): strong in BOTH hot and cool zones
+    for b in range(12, 16):
+        sb = sub_bins[b]
+        D[sb[1], 1] = rng.uniform(3000.0, 4500.0)
+        D[sb[1], 0] = rng.uniform(1800.0, 2600.0)
+
+    k_true = 2.8
+    true_w = np.array([0.6, 1.8], dtype=np.float64)  # state 0 cool, state 1 hot
+    init_w = np.array([1.0, 1.0], dtype=np.float64)
+    v_tot = float(np.sum(true_w))
+    zones = [
+        PlasmaZoneSpec(te=1.2, ne=1e17, volume_fraction=float(true_w[1] / v_tot), k_absorption=0.0),
+        PlasmaZoneSpec(te=0.6, ne=5e16, volume_fraction=float(true_w[0] / v_tot), k_absorption=k_true),
+    ]
+    i_rad = apply_multi_zone_rte([D[:, 1], D[:, 0]], zones)
+    y_full = apply_response_and_scale(i_rad, resp, v_tot, emission_scale="absolute")
+    y_sb = np.array([float(np.sum(y_full[sb])) for sb in sub_bins], dtype=np.float64)
+    sig_sb = np.full(len(sub_bins), 10.0, dtype=np.float64)
+
+    best_k, k_flag, updated_w = scan_absorption(
+        dictionary={"M1": D},
+        sub_bins=sub_bins,
+        spectral_response=resp,
+        y_dict={"M1": y_sb},
+        sigma_dict={"M1": sig_sb},
+        reduced_weights=init_w,
+        coolest_state_idx=0,
+        prone_mask=prone_mask,
+        return_weights=True,
+    )
+    assert best_k == pytest.approx(k_true, abs=0.1)
+    assert k_flag is False
+    np.testing.assert_allclose(updated_w, true_w, rtol=1e-6, atol=1e-6)
+
+
 
 
 

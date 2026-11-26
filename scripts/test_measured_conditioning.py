@@ -217,7 +217,7 @@ def test_standardized_preprocessing_helpers_contract() -> None:
     assert n_ov == 5
     assert steady_override.shape[0] == n_shots - 5
 
-    # Post-average morphological baseline with default se_size=25 & non-negative clamp
+    # Post-average morphological baseline with default se_size=65 & non-negative clamp
     x = np.linspace(340.0, 900.0, 400)
     mean_spec = 300.0 + 100.0 * np.sin(x / 40.0)
     mean_spec[150] += 4000.0
@@ -227,6 +227,6 @@ def test_standardized_preprocessing_helpers_contract() -> None:
     assert np.all(baselined >= 0.0)
     assert baselined[150] > 3000.0
     # Idempotency check
-    baselined_twice = apply_morphological_baseline(baselined, se_size=25)
+    baselined_twice = apply_morphological_baseline(baselined, se_size=65)
     np.testing.assert_allclose(baselined, baselined_twice, atol=1e-5)
 

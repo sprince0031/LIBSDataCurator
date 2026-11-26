@@ -69,6 +69,8 @@ public class ModelRefactoringTest {
         Map<String, List<String>> holdouts = new HashMap<>();
         holdouts.put("469", List.of("/path/point_5.csv"));
         familyProfile.setValidationHoldoutCsvs(holdouts);
+        familyProfile.setScaleFactor(6.5e-5);
+        familyProfile.setMaterialScaleFactors(Map.of("469", 7.2e-5, "470", 5.9e-5));
         profile.addMaterialFamilyProfile(familyProfile);
 
         // Test org.json roundtrip
@@ -85,5 +87,12 @@ public class ModelRefactoringTest {
         assertEquals(3, restored.getSpectralResponse().length);
         assertNotNull(restored.getMaterialFamilyProfile("Ferritic").getValidationHoldoutCsvs());
         assertTrue(restored.getMaterialFamilyProfile("Ferritic").getValidationHoldoutCsvs().containsKey("469"));
+        assertEquals(7.2e-5, restored.getMaterialFamilyProfile("Ferritic").getMaterialScaleFactors().get("469"), 1e-12);
+        assertEquals(5.9e-5, restored.getMaterialFamilyProfile("Ferritic").getMaterialScaleFactors().get("470"), 1e-12);
+
+        // Test Jackson deserialization of materialScaleFactors
+        InstrumentProfile jacksonRestored = objectMapper.readValue(json.toString(), InstrumentProfile.class);
+        assertNotNull(jacksonRestored.getMaterialFamilyProfile("Ferritic").getMaterialScaleFactors());
+        assertEquals(7.2e-5, jacksonRestored.getMaterialFamilyProfile("Ferritic").getMaterialScaleFactors().get("469"), 1e-12);
     }
 }

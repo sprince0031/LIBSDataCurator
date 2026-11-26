@@ -350,3 +350,54 @@ def test_element_neutrality_source_scan_ac3():
                 assert f'"{el}"' not in test_str and f"'{el}'" not in test_str, (
                     f"Found hardcoded element branching in roi_catalogue.py: {test_str}"
                 )
+
+
+def test_major_elements_retain_thin_non_resonance_and_trace_excluded_from_response_fit():
+    """SH-02: Major elements (>= 5 wt%) keep thin Ei > 2 eV ROIs in used_in_response_fit; < 0.1 wt% trace do not dominate R(lambda)."""
+    det_wl = np.linspace(360.0, 800.0, 881)  # 0.5 nm step
+    rows = []
+    # Major element A (93%): 1 strong resonance line (Ei=0.0) + 2 thin non-resonance lines (Ei=3.5, 4.0)
+    rows.append({
+        "species": "Al I", "element": "Al", "wavelength_nm": 395.0,
+        "Aki": 1e8, "Ei_eV": 0.0, "Ek_eV": 3.14, "g_i": 2.0, "g_k": 2.0,
+        "accuracy": "B", "unc": 0.10, "boltzmann_ok": True,
+    })
+    for wl, ek in [(670.0, 5.0), (784.0, 5.6)]:
+        rows.append({
+            "species": "Al I", "element": "Al", "wavelength_nm": wl,
+            "Aki": 2e7, "Ei_eV": 3.5, "Ek_eV": ek, "g_i": 2.0, "g_k": 4.0,
+            "accuracy": "B", "unc": 0.10, "boltzmann_ok": True,
+        })
+    # Major element B (6.95%): 1 thin non-resonance line (Ei=4.9 eV)
+    rows.append({
+        "species": "Si I", "element": "Si", "wavelength_nm": 571.0,
+        "Aki": 2e7, "Ei_eV": 4.9, "Ek_eV": 7.07, "g_i": 3.0, "g_k": 3.0,
+        "accuracy": "B", "unc": 0.10, "boltzmann_ok": True,
+    })
+    # Trace element C (0.05% < 0.1 wt%): many intense low-Ek lines across 400..650 nm
+    for k in range(8):
+        rows.append({
+            "species": "V I", "element": "V", "wavelength_nm": 410.0 + k * 30.0,
+            "Aki": 5e8, "Ei_eV": 0.3, "Ek_eV": 2.5, "g_i": 6.0, "g_k": 8.0,
+            "accuracy": "B", "unc": 0.10, "boltzmann_ok": True,
+        })
+
+    df_lines = pd.DataFrame(rows)
+    dict_ref = np.full_like(det_wl, 500.0)
+    compositions = {"AL1": {"Al": 93.0, "Si": 6.95, "V": 0.05}}
+    cond = {"AL1": make_mock_conditioned(det_wl, mean_counts=2000.0, sigma=10.0)}
+
+    rois = build_catalogue(
+        family="AlCasting",
+        compositions=compositions,
+        model_lines=df_lines,
+        dictionary_ref=dict_ref,
+        conditioned=cond,
+        detector_wavelengths=det_wl,
+    )
+
+    resp_elements = {r.dominant_element for r in rois if r.used_in_response_fit}
+    assert "Al" in resp_elements, f"Major element Al thin ROIs must be in used_in_response_fit, got {resp_elements}"
+    assert "Si" in resp_elements, f"Major element Si thin ROIs must be in used_in_response_fit, got {resp_elements}"
+    assert "V" not in resp_elements, f"Trace element (<0.1 wt%) V must not enter used_in_response_fit, got {resp_elements}"
+

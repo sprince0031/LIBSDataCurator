@@ -302,4 +302,29 @@ class LIBSDataServiceTest {
         assertNotEquals(mat0Sample0.nextGaussian(), mat1Sample0.nextGaussian(),
                 "Offset sample indices across distinct materials must yield independent deterministic noise streams");
     }
+
+    @Test
+    @DisplayName("resolveGradeScaleFactor prefers materialScaleFactors for known grades and falls back null-safely (SH-04)")
+    void testResolveGradeScaleFactorUsesPerGradeMapWithNullSafeFallback() {
+        com.medals.libsdatagenerator.model.MaterialFamilyProfile familyProfile =
+                new com.medals.libsdatagenerator.model.MaterialFamilyProfile("Phosphor_Bronze");
+        familyProfile.setScaleFactor(8.4e-5);
+        familyProfile.setMaterialScaleFactors(Map.of("551", 7.9e-5, "553", 5.9e-5));
+
+        com.medals.libsdatagenerator.model.matweb.MaterialGrade knownGrade =
+                new com.medals.libsdatagenerator.model.matweb.MaterialGrade();
+        knownGrade.setMaterialName("551");
+        assertEquals(7.9e-5, LIBSDataService.resolveGradeScaleFactor(knownGrade, familyProfile), 1e-12);
+
+        com.medals.libsdatagenerator.model.matweb.MaterialGrade unknownGrade =
+                new com.medals.libsdatagenerator.model.matweb.MaterialGrade();
+        unknownGrade.setMaterialName("556");
+        assertEquals(8.4e-5, LIBSDataService.resolveGradeScaleFactor(unknownGrade, familyProfile), 1e-12);
+
+        // Null-safety checks
+        familyProfile.setMaterialScaleFactors(null);
+        assertEquals(8.4e-5, LIBSDataService.resolveGradeScaleFactor(knownGrade, familyProfile), 1e-12);
+        assertEquals(8.4e-5, LIBSDataService.resolveGradeScaleFactor(null, familyProfile), 1e-12);
+        assertEquals(1.0, LIBSDataService.resolveGradeScaleFactor(knownGrade, null), 1e-12);
+    }
 }

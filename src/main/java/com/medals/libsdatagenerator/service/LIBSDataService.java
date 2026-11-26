@@ -572,8 +572,9 @@ public class LIBSDataService {
             }
 
             System.out.println("Fetching LIBS spectra from NIST for " + materialGrade.getMaterialName());
+            double resolvedScaleFactor = resolveGradeScaleFactor(materialGrade, familyProfile);
             globalSampleIndex = fetchAndProcessSpectra(fetchedSpectralData, compositions, plasmaZones, config, materialGrade,
-                    instrumentProfile, familyProfile.getScaleFactor(), globalSampleIndex);
+                    instrumentProfile, resolvedScaleFactor, globalSampleIndex);
             logger.info("Successfully fetched LIBS data for composition: " + materialGrade);
         }
         fetchedSpectralData.put(LIBSDataGenConstants.SPECTRAL_DATA_MAP_KEY_WAVELENGTHS, instrumentProfile.getWavelengthGrid());
@@ -739,6 +740,26 @@ public class LIBSDataService {
         return materialFamilyProfile;
     }
 
+    /**
+     * Resolves the per-grade calibration scale factor from {@code familyProfile.materialScaleFactors},
+     * falling back null-safely to {@code familyProfile.getScaleFactor()} for uncalibrated/synthetic grades.
+     */
+    static double resolveGradeScaleFactor(MaterialGrade materialGrade, MaterialFamilyProfile familyProfile) {
+        if (familyProfile == null) {
+            return 1.0;
+        }
+        double familyScale = familyProfile.getScaleFactor();
+        Map<String, Double> materialScaleFactors = familyProfile.getMaterialScaleFactors();
+        String gradeName = materialGrade != null ? materialGrade.getMaterialName() : null;
+        if (gradeName != null && materialScaleFactors != null) {
+            Double gradeScale = materialScaleFactors.getOrDefault(gradeName, familyScale);
+            if (gradeScale != null && Double.isFinite(gradeScale)) {
+                return gradeScale;
+            }
+        }
+        return familyScale;
+    }
+
     private MaterialFamilyProfile getMaterialFamilyProfileForMaterialGrade(MaterialGrade materialGrade, Boolean twoZone,
                                                                            InstrumentProfile instrumentProfile) {
         MaterialFamilyProfile familyProfile = instrumentProfile.getMaterialFamilyProfile(
@@ -750,6 +771,7 @@ public class LIBSDataService {
             MaterialFamilyProfile tempMaterialFamilyProfile = instrumentProfile.
                     getMaterialFamilyProfile(DEFAULT_MATERIAL_FAMILY_PROFILE);
             tempMaterialFamilyProfile.setScaleFactor(familyProfile.getScaleFactor());
+            tempMaterialFamilyProfile.setMaterialScaleFactors(familyProfile.getMaterialScaleFactors());
             familyProfile = tempMaterialFamilyProfile;
         }
         return familyProfile;

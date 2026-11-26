@@ -7,12 +7,13 @@ Key Features:
   1. Complete removal of post-NIST Voigt broadening & voigtProfile JSON objects.
   2. Automatic NIST ASD line acquisition & caching into data/nist_lines/ via scripts/nist_lines.py
      based on the material compositions passed via -c during calibrate.sh.
-  3. Morphological Opening continuum removal (default structuringElementSize = 25 channels).
+  3. Morphological Opening continuum removal (default structuringElementSize = 65 channels).
   4. 1:1 Normalized 2-Zone Radiative Transfer Equation (RTE) matching Java SpectrumUtils.
   5. ASD-Anchored Peak-Envelope P-Spline Spectral Response R(lambda) with Inverse-Family-Size
      Balanced Pooling, Huber Loss, and 2-Pass Alternating RTE Synchronization across all families.
 """
 
+import argparse
 import json
 import logging
 import os
@@ -26,7 +27,7 @@ if str(_repo_root) not in sys.path:
     sys.path.insert(0, str(_repo_root))
 if str(_script_dir) not in sys.path:
     sys.path.insert(0, str(_script_dir))
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -52,7 +53,7 @@ from nist_lines import (  # noqa: E402
     ACCURACY_UNCERTAINTY,
 )
 
-DEFAULT_MORPHOLOGICAL_STRUCT_SIZE = 25
+DEFAULT_MORPHOLOGICAL_STRUCT_SIZE = 65
 DEFAULT_NIST_LINES_DIR = SCRIPT_DIR.parent / "data" / "nist_lines"
 
 logger = logging.getLogger("gpu_calibration_engine")
@@ -237,10 +238,13 @@ class AsdLineAdvisor:
 
 
 class GpuLibsCalibrationEngine:
-    def __init__(self, manifest_path: str):
+    def __init__(self, manifest_path: str, refit_global_response: bool = False):
         self.manifest_path = Path(manifest_path)
         with open(self.manifest_path, "r", encoding="utf-8") as f:
             self.manifest = json.load(f)
+        self.refit_global_response = bool(
+            refit_global_response or self.manifest.get("refitGlobalResponse", False)
+        )
 
         # Configure logging directory and log file
         logs_dir_str = self.manifest.get("logsDir")
@@ -1175,6 +1179,38 @@ class GpuLibsCalibrationEngine:
         )
 
         families_dict = self.manifest.get("materialFamilies", {})
+        raw_target = self.manifest.get("targetMaterialFamily")
+        target_family = str(raw_target).strip() if raw_target is not None else ""
+        out_path = Path(self.manifest.get("outputProfilePath", "conf/instrument_profile.json"))
+
+        existing_prof_json: Optional[Dict[str, Any]] = None
+        existing_spectral_response: Optional[np.ndarray] = None
+        if out_path.exists():
+            try:
+                existing_prof_json = json.loads(out_path.read_text(encoding="utf-8"))
+                raw_sr = existing_prof_json.get("spectralResponse")
+                if isinstance(raw_sr, list) and len(raw_sr) > 0:
+                    existing_spectral_response = np.asarray(raw_sr, dtype=np.float64)
+            except Exception as exc:
+                logger.warning(f"[Engine] Could not read existing profile at {out_path}: {exc}")
+
+        freeze_global_response = (
+            bool(target_family)
+            and (not self.refit_global_response)
+            and (existing_spectral_response is not None)
+        )
+        if freeze_global_response:
+            active_families_dict = (
+                {target_family: families_dict[target_family]}
+                if target_family in families_dict
+                else {}
+            )
+            logger.info(
+                f"[Engine] Single-family refit for '{target_family}' with frozen global spectralResponse from {out_path}"
+            )
+        else:
+            active_families_dict = families_dict
+
         n_zones = int(self.manifest.get("numZones", 2))
         r_nist_int = int(float(self.manifest.get("nistResolvingPower", 3000.0)))
 
@@ -1186,7 +1222,7 @@ class GpuLibsCalibrationEngine:
         det_wl = None
 
         conditioned_debug_all = {}
-        for family_name, mat_list in families_dict.items():
+        for family_name, mat_list in active_families_dict.items():
             cal_mats = set(self.get_calibrated_materials(family_name))
             for mat in mat_list:
                 mat_name = str(mat.get("materialName", ""))
@@ -1260,11 +1296,11 @@ class GpuLibsCalibrationEngine:
                 add_sigma_nm=add_sigma_nm,
             )
 
-        # 4. Build ROI Catalogue across families
+        # 4. Build ROI Catalogue across active families
         all_rois = []
         rois_by_family = {}
         if not model_lines.empty:
-            for fam in families_dict.keys():
+            for fam in active_families_dict.keys():
                 fam_mats = [m for m, f in fam_map.items() if f == fam and m in dictionary]
                 if not fam_mats:
                     continue
@@ -1280,36 +1316,64 @@ class GpuLibsCalibrationEngine:
                 rois_by_family[fam] = fam_rois
                 all_rois.extend(fam_rois)
 
-        # 5. Execute Solver Pipeline (ROI Joint Solver if ROIs available, else legacy fallback)
+        # 5. Execute Solver Pipeline (ROI Joint Solver or frozen-response single-family refit)
         if all_rois:
             global_g1_passed, fam_g1_status = self.verify_global_gate_g1(
-                families_dict=families_dict,
+                families_dict=active_families_dict,
                 fam_map=fam_map,
                 dictionary=dictionary,
                 comp_map=comp_map,
                 rois_by_family=rois_by_family,
             )
-            result = run_joint_solver(
-                rois=all_rois,
-                dictionary=dictionary,
-                conditioned=cond_map,
-                detector_wavelengths=det_wl,
-                material_families=fam_map,
-                te_grid=self.te_grid.tolist(),
-                ne_grid=self.ne_grid.tolist(),
-                composition_scale_verified=global_g1_passed,
-            )
+            if freeze_global_response and existing_spectral_response is not None:
+                if len(existing_spectral_response) == len(det_wl):
+                    spectral_response = existing_spectral_response.copy()
+                elif (
+                    existing_prof_json is not None
+                    and isinstance(existing_prof_json.get("wavelengths"), list)
+                    and len(existing_prof_json["wavelengths"]) == len(existing_spectral_response)
+                ):
+                    existing_wl = np.asarray(existing_prof_json["wavelengths"], dtype=np.float64)
+                    spectral_response = np.interp(det_wl, existing_wl, existing_spectral_response)
+                else:
+                    raise ValueError(
+                        f"Frozen spectralResponse length ({len(existing_spectral_response)}) does not match "
+                        f"detector wavelength grid ({len(det_wl)}) and no matching 'wavelengths' grid found."
+                    )
+                solver_iterations = 0
+                solver_restart_spread = 0.0
+                trace_data = {
+                    "iterations": 0,
+                    "objective_phi": [],
+                    "beta": [],
+                    "spectralResponseFrozen": True,
+                }
+                all_flags = []
+            else:
+                result = run_joint_solver(
+                    rois=all_rois,
+                    dictionary=dictionary,
+                    conditioned=cond_map,
+                    detector_wavelengths=det_wl,
+                    material_families=fam_map,
+                    te_grid=self.te_grid.tolist(),
+                    ne_grid=self.ne_grid.tolist(),
+                    composition_scale_verified=global_g1_passed,
+                )
 
-            spectral_response = result.spectral_response
-            trace_data = {
-                "iterations": int(result.iterations),
-                "objective_phi": [float(p) for p in getattr(result, "history_phi", [result.objective_value])],
-                "beta": [b.tolist() if hasattr(b, "tolist") else list(b) for b in getattr(result, "history_beta", [result.response_beta])],
-            }
+                spectral_response = result.spectral_response
+                solver_iterations = int(result.iterations)
+                solver_restart_spread = float(result.response_restart_spread)
+                trace_data = {
+                    "iterations": solver_iterations,
+                    "objective_phi": [float(p) for p in getattr(result, "history_phi", [result.objective_value])],
+                    "beta": [b.tolist() if hasattr(b, "tolist") else list(b) for b in getattr(result, "history_beta", [result.response_beta])],
+                    "spectralResponseFrozen": False,
+                }
+                all_flags = list(result.flags)
 
-            all_flags = list(result.flags)
             fam_g1_failures: List[str] = []
-            for family_name in families_dict.keys():
+            for family_name in active_families_dict.keys():
                 fam_mats = [m for m, f in fam_map.items() if f == family_name and m in dictionary]
                 if not fam_mats:
                     continue
@@ -1357,12 +1421,25 @@ class GpuLibsCalibrationEngine:
                     y_dict[m] = y_m_sb
                     sigma_dict[m] = sig_m_sb
 
-                w_family, scales = solve_family_plasma(A_dict, y_dict, sigma_dict=sigma_dict)
+                w_family, scales = solve_family_plasma(
+                    A_dict,
+                    y_dict,
+                    sigma_dict=sigma_dict,
+                    te_grid=self.te_grid.tolist(),
+                    ne_grid=self.ne_grid.tolist(),
+                )
                 reduced_weights, red_penalty = reduce_zones_to_num_zones(
                     A_dict, y_dict, w_family, num_zones=n_zones, sigma_dict=sigma_dict
                 )
 
-                non_zero_states = np.where(reduced_weights > 0)[0]
+                reduced_weights = np.where(reduced_weights > 1e-6, reduced_weights, 0.0)
+                non_zero_states = np.where(reduced_weights > 1e-6)[0]
+                if len(non_zero_states) > n_zones:
+                    top_states = non_zero_states[np.argsort(reduced_weights[non_zero_states])[::-1][:n_zones]]
+                    pruned = np.zeros_like(reduced_weights)
+                    pruned[top_states] = reduced_weights[top_states]
+                    reduced_weights = pruned
+                    non_zero_states = np.where(reduced_weights > 1e-6)[0]
                 k_absorption = 0.0
                 if len(non_zero_states) >= 2:
                     te_vals = [self.te_grid[i // self.n_ne] for i in non_zero_states]
@@ -1411,7 +1488,8 @@ class GpuLibsCalibrationEngine:
                             prone_mask=prone_mask_list,
                             return_weights=True,
                         )
-                        non_zero_states = np.where(reduced_weights > 0)[0]
+                        reduced_weights = np.where(reduced_weights > 1e-6, reduced_weights, 0.0)
+                        non_zero_states = np.where(reduced_weights > 1e-6)[0]
                         if k_flag:
                             all_flags.append(f"K_ABSORPTION_AT_BOUND:{family_name}")
 
@@ -1531,24 +1609,28 @@ class GpuLibsCalibrationEngine:
                 all_flags = [f for f in all_flags if f != "COMPOSITION_SCALE_UNVERIFIED"]
                 all_flags.extend(fam_g1_failures)
 
-            # Update global profile fields
-            out_path = Path(self.manifest.get("outputProfilePath", "conf/instrument_profile.json"))
+            # Update global profile fields (preserving frozen spectralResponse on single-family refit)
             if out_path.exists():
                 prof_json = json.loads(out_path.read_text(encoding="utf-8"))
             else:
                 prof_json = {"schemaVersion": "1.0.0", "materialFamilyProfiles": {}}
             prof_json["emissionScale"] = "absolute"
-            prof_json["wavelengths"] = [round(float(w), 4) for w in det_wl]
-            prof_json["spectralResponse"] = [round(float(r), 6) for r in spectral_response]
-            prof_json["spectralResponseValidRangeNm"] = [round(float(det_wl[0]), 2), round(float(det_wl[-1]), 2)]
-            prof_json["validChannelRangeNm"] = [round(float(det_wl[0]), 4), round(float(det_wl[-1]), 4)]
-            prof_json["lineSpreadAddSigmaNm"] = [round(float(s), 6) for s in add_sigma_nm]
+            if not freeze_global_response:
+                prof_json["wavelengths"] = [round(float(w), 4) for w in det_wl]
+                prof_json["spectralResponse"] = [round(float(r), 6) for r in spectral_response]
+                prof_json["spectralResponseValidRangeNm"] = [round(float(det_wl[0]), 2), round(float(det_wl[-1]), 2)]
+                prof_json["validChannelRangeNm"] = [round(float(det_wl[0]), 4), round(float(det_wl[-1]), 4)]
+                prof_json["lineSpreadAddSigmaNm"] = [round(float(s), 6) for s in add_sigma_nm]
+                prof_json["numShots"] = total_shots
+            else:
+                prof_json.setdefault("wavelengths", [round(float(w), 4) for w in det_wl])
+                prof_json.setdefault("validChannelRangeNm", [round(float(det_wl[0]), 4), round(float(det_wl[-1]), 4)])
+                prof_json.setdefault("lineSpreadAddSigmaNm", [round(float(s), 6) for s in add_sigma_nm])
             prof_json["calibrationDiagnostics"] = {
                 "flags": all_flags,
-                "iterations": int(result.iterations),
-                "responseRestartSpread": round(float(result.response_restart_spread), 6),
+                "iterations": solver_iterations,
+                "responseRestartSpread": round(solver_restart_spread, 6),
             }
-            prof_json["numShots"] = total_shots
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(prof_json, indent=2), encoding="utf-8")
 
@@ -1572,8 +1654,17 @@ class GpuLibsCalibrationEngine:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: gpu_calibration_engine.py <path_to_manifest.json>")
-        sys.exit(1)
-    engine = GpuLibsCalibrationEngine(sys.argv[1])
+    parser = argparse.ArgumentParser(description="GPU/ROI LIBS Calibration Engine")
+    parser.add_argument("manifest_path", help="Path to calibration_manifest.json")
+    parser.add_argument(
+        "--refit-global-response",
+        action="store_true",
+        default=False,
+        help="Explicitly refit global spectralResponse even when targetMaterialFamily is set",
+    )
+    args = parser.parse_args()
+    engine = GpuLibsCalibrationEngine(
+        args.manifest_path,
+        refit_global_response=args.refit_global_response,
+    )
     engine.run()
