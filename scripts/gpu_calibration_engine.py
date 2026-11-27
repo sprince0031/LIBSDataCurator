@@ -7,7 +7,7 @@ Key Features:
   1. Complete removal of post-NIST Voigt broadening & voigtProfile JSON objects.
   2. Automatic NIST ASD line acquisition & caching into data/nist_lines/ via scripts/nist_lines.py
      based on the material compositions passed via -c during calibrate.sh.
-  3. Morphological Opening continuum removal (default structuringElementSize = 65 channels).
+  3. Morphological Opening continuum removal (default structuringElementSize = 45 channels).
   4. 1:1 Normalized 2-Zone Radiative Transfer Equation (RTE) matching Java SpectrumUtils.
   5. ASD-Anchored Peak-Envelope P-Spline Spectral Response R(lambda) with Inverse-Family-Size
      Balanced Pooling, Huber Loss, and 2-Pass Alternating RTE Synchronization across all families.
@@ -53,7 +53,7 @@ from nist_lines import (  # noqa: E402
     ACCURACY_UNCERTAINTY,
 )
 
-DEFAULT_MORPHOLOGICAL_STRUCT_SIZE = 65
+DEFAULT_MORPHOLOGICAL_STRUCT_SIZE = 45
 DEFAULT_NIST_LINES_DIR = SCRIPT_DIR.parent / "data" / "nist_lines"
 
 logger = logging.getLogger("gpu_calibration_engine")
@@ -1171,6 +1171,7 @@ class GpuLibsCalibrationEngine:
             solve_family_plasma,
             reduce_zones_to_num_zones,
             scan_absorption,
+            select_physical_two_zone_with_absorption,
             compute_family_scales_and_sharing_penalty,
             compute_plasma_dispersion,
             compute_element_parity,
@@ -1296,20 +1297,34 @@ class GpuLibsCalibrationEngine:
                 add_sigma_nm=add_sigma_nm,
             )
 
-        # 4. Build ROI Catalogue across active families
+        # 4. Build ROI Catalogue across active families using a 1D physical interior reference state (Te~0.9 eV, Ne~1e17)
         all_rois = []
         rois_by_family = {}
+        ref_te_idx = int(np.argmin(np.abs(self.te_grid - 0.9))) if len(self.te_grid) > 0 else 0
+        ref_ne_idx = (
+            int(np.argmin(np.abs(np.log10(np.maximum(self.ne_grid, 1.0)) - 17.0)))
+            if len(self.ne_grid) > 0
+            else 0
+        )
+        ref_state_col = ref_te_idx * max(self.n_ne, 1) + ref_ne_idx
+
         if not model_lines.empty:
             for fam in active_families_dict.keys():
                 fam_mats = [m for m, f in fam_map.items() if f == fam and m in dictionary]
                 if not fam_mats:
                     continue
                 ref_mat = fam_mats[0]
+                D_ref_mat = dictionary[ref_mat]
+                if D_ref_mat.ndim == 2 and D_ref_mat.shape[1] > 0:
+                    col_i = min(ref_state_col, D_ref_mat.shape[1] - 1)
+                    dict_ref_1d = D_ref_mat[:, col_i]
+                else:
+                    dict_ref_1d = D_ref_mat
                 fam_rois = build_catalogue(
                     family=fam,
                     compositions={m: comp_map[m] for m in fam_mats},
                     model_lines=model_lines,
-                    dictionary_ref=dictionary[ref_mat],
+                    dictionary_ref=dict_ref_1d,
                     conditioned={m: cond_map[m] for m in fam_mats},
                     detector_wavelengths=det_wl,
                 )
@@ -1350,14 +1365,24 @@ class GpuLibsCalibrationEngine:
                 }
                 all_flags = []
             else:
+                manifest_k = int(self.manifest.get("splineKnots", 8))
+                solver_initial_k = max(5, min(manifest_k, 8))
+                solver_min_k = min(6, solver_initial_k)
+                # Keep mu_r gentle for solve_block_b (manifest splinePenaltyMuR=100 over-smooths R(lambda) flat,
+                # while mu_r=2.0 with K in [6, 8] resolves the efficiency curve smoothly with spread < 0.10)
+                solver_mu_r = 2.0
                 result = run_joint_solver(
                     rois=all_rois,
+                    rois_by_family=rois_by_family,
                     dictionary=dictionary,
                     conditioned=cond_map,
                     detector_wavelengths=det_wl,
                     material_families=fam_map,
                     te_grid=self.te_grid.tolist(),
                     ne_grid=self.ne_grid.tolist(),
+                    mu_r=solver_mu_r,
+                    initial_k=solver_initial_k,
+                    min_k=solver_min_k,
                     composition_scale_verified=global_g1_passed,
                 )
 
@@ -1379,7 +1404,11 @@ class GpuLibsCalibrationEngine:
                     continue
 
                 fam_rois = rois_by_family.get(family_name, [])
-                thin_roi_sbs = [(r, sb) for r in fam_rois if not r.self_absorption_prone for sb in r.sub_bins]
+                # Prefer non-trace thin ROIs (used_in_response_fit) so <0.1 wt% trace ROIs do not
+                # drive plasma temperature; fall back to all non-prone ROIs only if empty.
+                thin_roi_sbs = [(r, sb) for r in fam_rois if r.used_in_response_fit for sb in r.sub_bins]
+                if not thin_roi_sbs:
+                    thin_roi_sbs = [(r, sb) for r in fam_rois if not r.self_absorption_prone for sb in r.sub_bins]
                 if not thin_roi_sbs:
                     thin_roi_sbs = [(r, sb) for r in fam_rois for sb in r.sub_bins]
                 thin_sub_bins = [sb for _, sb in thin_roi_sbs]
@@ -1417,6 +1446,9 @@ class GpuLibsCalibrationEngine:
                         )
                         y_m_sb[b_idx] = float(var_info["Y"])
                         sig_m_sb[b_idx] = float(var_info["sigma"])
+                    # Floor sub-bin sigma at 5% of peak sub-bin flux to prevent wing-dominance bias
+                    y_peak_floor = 0.05 * float(np.max(y_m_sb)) if len(y_m_sb) > 0 else 0.0
+                    sig_m_sb = np.maximum(sig_m_sb, y_peak_floor)
                     A_dict[m] = A_m
                     y_dict[m] = y_m_sb
                     sigma_dict[m] = sig_m_sb
@@ -1427,85 +1459,115 @@ class GpuLibsCalibrationEngine:
                     sigma_dict=sigma_dict,
                     te_grid=self.te_grid.tolist(),
                     ne_grid=self.ne_grid.tolist(),
-                )
-                reduced_weights, red_penalty = reduce_zones_to_num_zones(
-                    A_dict, y_dict, w_family, num_zones=n_zones, sigma_dict=sigma_dict
+                    te_max=1.5,
                 )
 
-                reduced_weights = np.where(reduced_weights > 1e-6, reduced_weights, 0.0)
-                non_zero_states = np.where(reduced_weights > 1e-6)[0]
+                # Assemble active thin + prone ROI sub-bins for joint physical 2-zone + k_abs selection
+                all_roi_sbs = [
+                    (r, sb) for r in fam_rois
+                    if (r.used_in_response_fit or r.self_absorption_prone)
+                    for sb in r.sub_bins
+                ]
+                if not all_roi_sbs:
+                    all_roi_sbs = list(thin_roi_sbs)
+                all_sub_bins = [sb for _, sb in all_roi_sbs]
+                prone_mask_list = [bool(r.self_absorption_prone) for r, _ in all_roi_sbs]
+
+                y_all_sb = {}
+                sigma_all_sb = {}
+                for m in fam_mats:
+                    cond_m = cond_map[m]
+                    y_m_vec = cond_m.preprocessed_mean
+                    if cond_m.lit_mask is not None and not np.all(cond_m.lit_mask):
+                        unlit_sig = cond_m.sigma_mean[~cond_m.lit_mask]
+                        dark_std = float(np.median(unlit_sig)) if len(unlit_sig) > 0 else 30.0
+                    else:
+                        dark_std = 30.0
+
+                    y_m_full = np.zeros(len(all_roi_sbs), dtype=np.float64)
+                    sig_m_full = np.zeros(len(all_roi_sbs), dtype=np.float64)
+                    for b_idx, (r_obj, sb) in enumerate(all_roi_sbs):
+                        var_info = compute_sub_bin_variances(
+                            channels=list(sb),
+                            mean_spectrum=y_m_vec,
+                            sigma_mean=cond_m.sigma_mean,
+                            model_lines=getattr(r_obj, "model_lines", []),
+                            model_error_fraction=0.10,
+                            dark_std=dark_std,
+                        )
+                        y_m_full[b_idx] = float(var_info["Y"])
+                        sig_m_full[b_idx] = float(var_info["sigma"])
+                    y_all_floor = 0.05 * float(np.max(y_m_full)) if len(y_m_full) > 0 else 0.0
+                    sig_m_full = np.maximum(sig_m_full, y_all_floor)
+                    y_all_sb[m] = y_m_full
+                    sigma_all_sb[m] = sig_m_full
+
+                reduced_weights, k_absorption, k_flag, red_penalty = select_physical_two_zone_with_absorption(
+                    A_thin_dict=A_dict,
+                    y_thin_dict=y_dict,
+                    sigma_thin_dict=sigma_dict,
+                    w_family=w_family,
+                    dictionary={m: dictionary[m] for m in fam_mats},
+                    all_sub_bins=all_sub_bins,
+                    prone_mask=prone_mask_list,
+                    spectral_response=spectral_response,
+                    y_all_dict=y_all_sb,
+                    sigma_all_dict=sigma_all_sb,
+                    te_grid=self.te_grid.tolist(),
+                    ne_grid=self.ne_grid.tolist(),
+                    num_zones=n_zones,
+                    max_hot_te_ev=1.5,
+                )
+                if k_flag:
+                    all_flags.append(f"K_ABSORPTION_AT_BOUND:{family_name}")
+
+                # Flux-relative zone pruning: flux_j = sum(A[:, j] * w[j]) > 1e-6 * sum(flux) and w[j] > 0
+                fam_col_flux = np.zeros_like(reduced_weights, dtype=np.float64)
+                for m in fam_mats:
+                    fam_col_flux += np.sum(np.maximum(A_dict[m], 0.0), axis=0)
+                emitted_flux = fam_col_flux * np.maximum(reduced_weights, 0.0)
+                total_emitted_flux = float(np.sum(emitted_flux))
+                if total_emitted_flux > 0.0:
+                    keep_mask = (reduced_weights > 0.0) & (emitted_flux > 1e-6 * total_emitted_flux)
+                else:
+                    w_sum_fb = float(np.sum(np.maximum(reduced_weights, 0.0)))
+                    keep_mask = (reduced_weights > 0.0) & (reduced_weights > 1e-6 * w_sum_fb) if w_sum_fb > 0.0 else np.zeros_like(reduced_weights, dtype=bool)
+                reduced_weights = np.where(keep_mask, reduced_weights, 0.0)
+                non_zero_states = np.where(keep_mask)[0]
                 if len(non_zero_states) > n_zones:
-                    top_states = non_zero_states[np.argsort(reduced_weights[non_zero_states])[::-1][:n_zones]]
+                    top_states = non_zero_states[np.argsort(emitted_flux[non_zero_states])[::-1][:n_zones]]
                     pruned = np.zeros_like(reduced_weights)
                     pruned[top_states] = reduced_weights[top_states]
                     reduced_weights = pruned
-                    non_zero_states = np.where(reduced_weights > 1e-6)[0]
-                k_absorption = 0.0
-                if len(non_zero_states) >= 2:
-                    te_vals = [self.te_grid[i // self.n_ne] for i in non_zero_states]
-                    coolest_local_idx = int(np.argmin(te_vals))
-                    coolest_state_idx = non_zero_states[coolest_local_idx]
-
-                    all_roi_sbs = [(r, sb) for r in fam_rois for sb in r.sub_bins]
-                    all_sub_bins = [sb for _, sb in all_roi_sbs]
-                    prone_mask_list = [r.self_absorption_prone for r, _ in all_roi_sbs]
-                    if any(prone_mask_list):
-                        y_all_sb = {}
-                        sigma_all_sb = {}
-                        for m in fam_mats:
-                            cond_m = cond_map[m]
-                            y_m_vec = cond_m.preprocessed_mean
-                            if cond_m.lit_mask is not None and not np.all(cond_m.lit_mask):
-                                unlit_sig = cond_m.sigma_mean[~cond_m.lit_mask]
-                                dark_std = float(np.median(unlit_sig)) if len(unlit_sig) > 0 else 30.0
-                            else:
-                                dark_std = 30.0
-
-                            y_m_full = np.zeros(len(all_roi_sbs), dtype=np.float64)
-                            sig_m_full = np.zeros(len(all_roi_sbs), dtype=np.float64)
-                            for b_idx, (r_obj, sb) in enumerate(all_roi_sbs):
-                                var_info = compute_sub_bin_variances(
-                                    channels=list(sb),
-                                    mean_spectrum=y_m_vec,
-                                    sigma_mean=cond_m.sigma_mean,
-                                    model_lines=getattr(r_obj, "model_lines", []),
-                                    model_error_fraction=0.10,
-                                    dark_std=dark_std,
-                                )
-                                y_m_full[b_idx] = float(var_info["Y"])
-                                sig_m_full[b_idx] = float(var_info["sigma"])
-                            y_all_sb[m] = y_m_full
-                            sigma_all_sb[m] = sig_m_full
-
-                        k_absorption, k_flag, reduced_weights = scan_absorption(
-                            dictionary={m: dictionary[m] for m in fam_mats},
-                            sub_bins=all_sub_bins,
-                            spectral_response=spectral_response,
-                            y_dict=y_all_sb,
-                            sigma_dict=sigma_all_sb,
-                            reduced_weights=reduced_weights,
-                            coolest_state_idx=int(coolest_state_idx),
-                            prone_mask=prone_mask_list,
-                            return_weights=True,
-                        )
-                        reduced_weights = np.where(reduced_weights > 1e-6, reduced_weights, 0.0)
-                        non_zero_states = np.where(reduced_weights > 1e-6)[0]
-                        if k_flag:
-                            all_flags.append(f"K_ABSORPTION_AT_BOUND:{family_name}")
+                    non_zero_states = np.where(reduced_weights > 0.0)[0]
+                if len(non_zero_states) < 2:
+                    k_absorption = 0.0
 
                 nz_indices = sorted(non_zero_states, key=lambda idx: self.te_grid[idx // self.n_ne], reverse=True)
+                A_all_dict = {}
+                for m in fam_mats:
+                    D_m = dictionary[m]
+                    A_all_m = np.zeros((len(all_sub_bins), D_m.shape[1]), dtype=np.float64)
+                    for b_idx, sb in enumerate(all_sub_bins):
+                        sb_arr = np.asarray(sb, dtype=np.int64)
+                        A_all_m[b_idx, :] = np.sum(
+                            D_m[sb_arr, :] * spectral_response[sb_arr, np.newaxis], axis=0
+                        )
+                    A_all_dict[m] = A_all_m
+
                 scale_factor, mat_scales, sharing_penalty = compute_family_scales_and_sharing_penalty(
-                    A_dict,
-                    y_dict,
+                    A_all_dict,
+                    y_all_sb,
                     reduced_weights,
-                    sigma_dict=sigma_dict,
+                    sigma_dict=sigma_all_sb,
                     k_absorption=k_absorption,
                     dictionary={m: dictionary[m] for m in fam_mats},
-                    sub_bins=thin_sub_bins,
+                    sub_bins=all_sub_bins,
                     spectral_response=spectral_response,
                     nz_indices=nz_indices,
                     te_grid=self.te_grid.tolist(),
                     ne_grid=self.ne_grid.tolist(),
+                    scale_mode="ols",
                 )
 
                 point_solutions = []
@@ -1514,7 +1576,12 @@ class GpuLibsCalibrationEngine:
                     for pt_name, pt_spec in pt_dict.items():
                         y_pt_sb = np.array([np.sum(pt_spec[np.array(sb, dtype=np.int64)]) for sb in thin_sub_bins])
                         w_pt, _ = solve_family_plasma(
-                            {m: A_dict[m]}, {m: y_pt_sb}, sigma_dict={m: sigma_dict[m]}
+                            {m: A_dict[m]},
+                            {m: y_pt_sb},
+                            sigma_dict={m: sigma_dict[m]},
+                            te_grid=self.te_grid.tolist(),
+                            ne_grid=self.ne_grid.tolist(),
+                            te_max=1.5,
                         )
                         point_solutions.append(w_pt)
 
@@ -1540,7 +1607,7 @@ class GpuLibsCalibrationEngine:
                         "teStdDev": round(te_std, 4),
                         "Ne": float(f"{ne_val:.4e}"),
                         "neLogStdDev": round(ne_log_std, 4),
-                        "volumeFraction": round(vf, 4),
+                        "volumeFraction": round(vf, 6),
                         "kAbsorption": round(kz, 4),
                     })
 
@@ -1582,8 +1649,8 @@ class GpuLibsCalibrationEngine:
                 fam_profile = {
                     "materialFamily": family_name,
                     "resolution": r_nist_int,
-                    "scaleFactor": round(scale_factor_final, 8),
-                    "materialScaleFactors": {m: round(float(sc), 8) for m, sc in mat_scales_final.items()},
+                    "scaleFactor": round(scale_factor_final, 10),
+                    "materialScaleFactors": {m: round(float(sc), 10) for m, sc in mat_scales_final.items()},
                     "plasmaZones": plasma_zones_json,
                     "calibrationStats": cal_stats,
                     "validationHoldoutCsvs": holdout_map,

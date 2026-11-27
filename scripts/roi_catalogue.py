@@ -41,6 +41,12 @@ DEFAULT_MASK_WINDOWS_NM: List[Tuple[float, float]] = [
     (421.9, 423.5),   # Ca I
 ]
 
+#: Tramp Ca II windows exempted for major certified matrix elements (>= 5 wt%, e.g., Al I 396.15 nm)
+TRAMP_CA_II_MASK_WINDOWS_NM: Tuple[Tuple[float, float], ...] = (
+    (392.6, 394.2),
+    (396.0, 397.7),
+)
+
 DEFAULT_ROI_HALF_WIDTH_NM: float = 1.2
 DEFAULT_SUB_BIN_PIXELS: int = 4
 DEFAULT_LINES_PER_BAND: int = 12
@@ -48,7 +54,7 @@ DEFAULT_LINES_PER_ELEMENT: int = 6
 DEFAULT_PRONE_EI_EV: float = 2.0
 DEFAULT_PRONE_ELEMENT_WT_THRESHOLD: float = 5.0
 DEFAULT_MIN_CERTIFIED_WT: float = 0.05
-DEFAULT_MIN_RESPONSE_WT: float = 0.10
+DEFAULT_MIN_RESPONSE_WT: float = 1.0
 DEFAULT_MAX_UNC: float = 0.25
 DEFAULT_MIN_LINE_RATIO: float = 1e-4
 DEFAULT_MIN_WINDOW_LINE_FRACTION: float = 0.10
@@ -93,9 +99,10 @@ class RoiWindow:
     dominant_element: str
     model_lines: List[Dict[str, Any]] = field(default_factory=list)
     per_material: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    family: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out = {
             "roiId": self.roi_id,
             "minNm": round(self.min_nm, 3),
             "maxNm": round(self.max_nm, 3),
@@ -107,6 +114,9 @@ class RoiWindow:
             "modelLines": self.model_lines,
             "perMaterial": self.per_material,
         }
+        if self.family:
+            out["family"] = self.family
+        return out
 
 
 def is_line_masked(wl_nm: float, mask_windows: Optional[List[Tuple[float, float]]] = None) -> bool:
@@ -125,6 +135,7 @@ def get_candidates(
     min_certified_wt: float = DEFAULT_MIN_CERTIFIED_WT,
     max_unc: float = DEFAULT_MAX_UNC,
     mask_windows: Optional[List[Tuple[float, float]]] = None,
+    major_element_wt_threshold: float = DEFAULT_PRONE_ELEMENT_WT_THRESHOLD,
 ) -> pd.DataFrame:
     """Filter model lines to eligible candidates (R5.1, R5.2)."""
     # 1. Identify certified elements with max wt% >= min_certified_wt
@@ -150,8 +161,18 @@ def get_candidates(
     if "unc" in df.columns:
         df = df[df["unc"] <= max_unc].copy()
 
-    # Exclude masked windows
-    mask = [not is_line_masked(wl, mask_windows) for wl in df["wavelength_nm"]]
+    # Exclude masked windows, exempting major certified matrix elements (>= 5 wt%)
+    # from tramp Ca II windows (392.6-394.2, 396.0-397.7 nm) so primary lines are retained
+    windows_all = DEFAULT_MASK_WINDOWS_NM if mask_windows is None else mask_windows
+    ca_exempt_set = set(TRAMP_CA_II_MASK_WINDOWS_NM)
+    windows_major = [w for w in windows_all if tuple(w) not in ca_exempt_set]
+    mask = []
+    for _, row in df.iterrows():
+        wl = float(row["wavelength_nm"])
+        el = str(row["element"])
+        is_major_non_ca = (elem_max_wt.get(el, 0.0) >= major_element_wt_threshold) and (el != "Ca")
+        eff_windows = windows_major if is_major_non_ca else windows_all
+        mask.append(not is_line_masked(wl, eff_windows))
     df = df[mask].copy()
 
     return df.reset_index(drop=True)
@@ -252,7 +273,13 @@ def build_catalogue(
 
     # 1. Candidates
     cands = get_candidates(
-        compositions, model_lines, lit_range, min_certified_wt, max_unc, mask_windows_nm
+        compositions,
+        model_lines,
+        lit_range,
+        min_certified_wt,
+        max_unc,
+        mask_windows_nm,
+        major_element_wt_threshold=prone_element_wt_threshold,
     )
     if cands.empty:
         return []
@@ -274,10 +301,22 @@ def build_catalogue(
 
     # Precalculate window model sums across detector
     # W_p(wl) over [wl - roi_half_width, wl + roi_half_width]
-    dict_ref = np.asarray(dictionary_ref, dtype=np.float64)
+    # Defensively collapse 2D dictionary_ref to a 1D interior-state reference spectrum
+    dict_ref_raw = np.asarray(dictionary_ref, dtype=np.float64)
+    if dict_ref_raw.ndim == 2:
+        if dict_ref_raw.shape[0] == len(det_wl):
+            dict_ref = np.mean(dict_ref_raw, axis=1)
+        elif dict_ref_raw.shape[1] == len(det_wl):
+            dict_ref = np.mean(dict_ref_raw, axis=0)
+        else:
+            dict_ref = dict_ref_raw[:, 0]
+    else:
+        dict_ref = dict_ref_raw.reshape(-1)
 
     cand_indices: List[int] = []
     cand_win_fluxes: List[float] = []
+    valid_win_fluxes: List[float] = []
+    valid_weighted_sts: List[float] = []
 
     for idx, row in cands.iterrows():
         wl = float(row["wavelength_nm"])
@@ -287,8 +326,22 @@ def build_catalogue(
         win_sum = float(np.sum(dict_ref[mask_chan]))
         cand_indices.append(idx)
         cand_win_fluxes.append(win_sum)
+        # Exclude saturated/invalid windows when normalizing detectability ceilings
+        # so a saturated resonance peak cannot starve valid unsaturated lines.
+        if np.any(mask_chan):
+            win_valid = True
+            for cond in conditioned.values():
+                if getattr(cond, "valid_mask", None) is not None:
+                    if not bool(np.all(np.asarray(cond.valid_mask, dtype=bool)[mask_chan])):
+                        win_valid = False
+                        break
+            if win_valid:
+                valid_win_fluxes.append(win_sum)
+                valid_weighted_sts.append(float(row["weighted_st"]))
 
-    max_win_flux = max(cand_win_fluxes) if cand_win_fluxes else 0.0
+    max_win_flux = max(valid_win_fluxes) if valid_win_fluxes else (max(cand_win_fluxes) if cand_win_fluxes else 0.0)
+    if valid_weighted_sts:
+        max_weighted_st = max(valid_weighted_sts)
 
     # 2. Filter by Model Detectability and Measured Detectability
     detectable_candidates = []
@@ -472,11 +525,16 @@ def build_catalogue(
             selected_for_el.append(line_wl)
             selected_thin_wls.append(line_wl)
 
-        # Pass 2: prone lines only for remaining slots, avoiding overlap with selected thin ROIs
-        if len(selected_for_el) < el_limit and (not is_trace_el or not selected_for_el):
+        # Pass 2: prone lines (always reserve up to 3 prone slots for major elements >= 5 wt%
+        # so primary resonance lines like Cu 510.55, Al 396.15, Fe 372/373/404, Cr 425/427/428
+        # survive for self-absorption calibration; thin and prone windows are merged separately below)
+        is_major_el = elem_max_wt.get(el, 0.0) >= prone_element_wt_threshold
+        prone_quota = max(min(3, lines_per_element), max(0, el_limit - len(selected_for_el))) if is_major_el else max(0, el_limit - len(selected_for_el))
+        if prone_quota > 0 and (not is_trace_el or not selected_for_el):
             el_prone = el_all[el_all["is_prone"]].sort_values(by="weighted_st", ascending=False)
+            added_prone = 0
             for _, row in el_prone.iterrows():
-                if len(selected_for_el) >= el_limit:
+                if added_prone >= prone_quota:
                     break
                 line_wl = float(row["wl_nm"])
                 cand_idx = int(row["idx"])
@@ -484,31 +542,81 @@ def build_catalogue(
                     continue
                 if any(abs(line_wl - sel_wl) < min_line_spacing_nm for sel_wl in selected_for_el):
                     continue
-                if any(abs(line_wl - t_wl) <= 2.0 * roi_half_width_nm for t_wl in selected_thin_wls):
-                    continue
                 selected_indices.add(cand_idx)
                 selected_for_el.append(line_wl)
+                added_prone += 1
 
     if not selected_indices:
         return []
 
-    # 4. Windows, Merging and Sub-bin partitioning
+    # 4. Windows, Separate Thin/Prone Merging and Channel-Disjoint Sub-bin Partitioning
     df_sel = df_det[df_det["idx"].isin(selected_indices)].sort_values(by="wl_nm").reset_index(drop=True)
+    df_sel_thin = df_sel[~df_sel["is_prone"]]
+    df_sel_prone = df_sel[df_sel["is_prone"]]
 
-    raw_windows = [(float(row["wl_nm"]) - roi_half_width_nm, float(row["wl_nm"]) + roi_half_width_nm) for _, row in df_sel.iterrows()]
-    merged_intervals = merge_windows(raw_windows)
+    thin_raw = [
+        (float(row["wl_nm"]) - roi_half_width_nm, float(row["wl_nm"]) + roi_half_width_nm)
+        for _, row in df_sel_thin.iterrows()
+    ]
+    prone_raw = [
+        (float(row["wl_nm"]) - roi_half_width_nm, float(row["wl_nm"]) + roi_half_width_nm)
+        for _, row in df_sel_prone.iterrows()
+    ]
+    merged_prone = merge_windows(prone_raw)
+    merged_thin_raw = merge_windows(thin_raw)
+
+    # Subtract padded prone intervals from thin intervals so prone peak shoulders never
+    # spill into used_in_response_fit thin windows, and drop narrow truncated fragments.
+    def _subtract_intervals(
+        base: List[Tuple[float, float]],
+        cuts: List[Tuple[float, float]],
+        pad_nm: float = 0.0,
+        min_width_nm: float = 0.0,
+    ) -> List[Tuple[float, float]]:
+        remaining = list(base)
+        for c_lo_raw, c_hi_raw in cuts:
+            c_lo = c_lo_raw - pad_nm
+            c_hi = c_hi_raw + pad_nm
+            next_rem: List[Tuple[float, float]] = []
+            for b_lo, b_hi in remaining:
+                if c_hi <= b_lo or c_lo >= b_hi:
+                    next_rem.append((b_lo, b_hi))
+                else:
+                    if b_lo < c_lo and (c_lo - b_lo) >= min_width_nm:
+                        next_rem.append((b_lo, c_lo))
+                    if c_hi < b_hi and (b_hi - c_hi) >= min_width_nm:
+                        next_rem.append((c_hi, b_hi))
+            remaining = next_rem
+        return remaining
+
+    merged_thin = _subtract_intervals(
+        merged_thin_raw,
+        merged_prone,
+        pad_nm=0.5 * roi_half_width_nm,
+        min_width_nm=roi_half_width_nm,
+    )
+
+    tagged_intervals: List[Tuple[float, float, bool]] = [
+        (lo, hi, False) for lo, hi in merged_thin
+    ] + [
+        (lo, hi, True) for lo, hi in merged_prone
+    ]
+    tagged_intervals.sort(key=lambda item: (item[0], item[1]))
 
     rois: List[RoiWindow] = []
+    used_channels: Set[int] = set()
 
-    for roi_idx, (w_lo, w_hi) in enumerate(merged_intervals):
-        # Channels in merged window
+    for w_lo, w_hi, is_prone_group in tagged_intervals:
+        # Channels in window (strictly disjoint across ROIs)
         chan_mask = (det_wl >= w_lo) & (det_wl <= w_hi)
-        chan_indices = [int(p) for p in np.where(chan_mask)[0]]
+        chan_indices = [int(p) for p in np.where(chan_mask)[0] if int(p) not in used_channels]
         if len(chan_indices) == 0:
             continue
 
         # Model lines in window
         in_win = df_det[(df_det["wl_nm"] >= w_lo) & (df_det["wl_nm"] <= w_hi)]
+        if in_win.empty:
+            continue
         model_lines_list: List[Dict[str, Any]] = []
         for _, r in in_win.iterrows():
             model_lines_list.append({
@@ -521,14 +629,14 @@ def build_catalogue(
             })
 
         # Calculate prone status:
-        # A merged window is prone if any prone line contributes more than 30% of its reference model flux
-        total_win_flux = float(np.sum(dict_ref[chan_mask]))
+        # Prone group windows stay prone; thin group windows are also checked against
+        # any unselected prone line contributing > prone_flux_fraction_merged.
+        total_win_flux = float(np.sum(dict_ref[chan_indices]))
         prone_lines = in_win[in_win["is_prone"]]
 
-        is_window_prone = False
-        if not prone_lines.empty:
+        is_window_prone = bool(is_prone_group)
+        if not is_window_prone and not prone_lines.empty:
             if total_win_flux > 0:
-                # Estimate flux contribution of prone lines
                 prone_st = float(prone_lines["weighted_st"].sum())
                 total_st = float(in_win["weighted_st"].sum())
                 if total_st > 0 and (prone_st / total_st > prone_flux_fraction_merged):
@@ -548,8 +656,9 @@ def build_catalogue(
         is_trace_dominated = (elem_max_wt.get(dom_elem, 0.0) < min_response_wt) or non_trace_thin.empty
         used_in_response = (not is_window_prone) and (not is_trace_dominated)
 
+        used_channels.update(chan_indices)
         center_wl = 0.5 * (w_lo + w_hi)
-        roi_id = f"ROI_{roi_idx:03d}_{dom_elem}_{int(round(center_wl))}"
+        roi_id = f"ROI_{len(rois):03d}_{dom_elem}_{int(round(center_wl))}"
 
         sub_bins = partition_sub_bins(chan_indices, sub_bin_pixels)
 
@@ -563,6 +672,7 @@ def build_catalogue(
             used_in_response_fit=used_in_response,
             dominant_element=dom_elem,
             model_lines=model_lines_list,
+            family=family,
         ))
 
     # Safety fallback if only trace (< min_response_wt) thin ROIs exist

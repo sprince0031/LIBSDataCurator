@@ -401,3 +401,57 @@ def test_major_elements_retain_thin_non_resonance_and_trace_excluded_from_respon
     assert "Si" in resp_elements, f"Major element Si thin ROIs must be in used_in_response_fit, got {resp_elements}"
     assert "V" not in resp_elements, f"Trace element (<0.1 wt%) V must not enter used_in_response_fit, got {resp_elements}"
 
+
+def test_major_element_ca_ii_exemption_and_separated_thin_prone_windows():
+    """AI-5: Major matrix elements (>= 5 wt%) exempt from Ca II tramp mask; prone lines survive alongside nearby thin lines."""
+    det_wl = np.linspace(380.0, 540.0, 641)  # 0.25 nm step
+    rows = [
+        # Major Al resonance line at 396.152 nm (inside Ca II tramp mask 396.0-397.7 nm)
+        {
+            "species": "Al I", "element": "Al", "wavelength_nm": 396.152,
+            "Aki": 9.8e7, "Ei_eV": 0.014, "Ek_eV": 3.143, "g_i": 4.0, "g_k": 2.0,
+            "accuracy": "B+", "unc": 0.07, "boltzmann_ok": True,
+        },
+        # Major Cu prone line at 510.554 nm (Ei=1.389 <= 2.0) adjacent to a thin line at 512.7 nm (within old 2.4 nm veto!)
+        {
+            "species": "Cu I", "element": "Cu", "wavelength_nm": 510.554,
+            "Aki": 2.0e6, "Ei_eV": 1.389, "Ek_eV": 3.817, "g_i": 6.0, "g_k": 4.0,
+            "accuracy": "B", "unc": 0.10, "boltzmann_ok": True,
+        },
+        {
+            "species": "Cu I", "element": "Cu", "wavelength_nm": 512.700,
+            "Aki": 4.0e7, "Ei_eV": 3.786, "Ek_eV": 6.200, "g_i": 4.0, "g_k": 6.0,
+            "accuracy": "B", "unc": 0.10, "boltzmann_ok": True,
+        },
+        # Minor trace Ca inside 396.8 nm must still be masked out
+        {
+            "species": "Ca II", "element": "Ca", "wavelength_nm": 396.847,
+            "Aki": 1.4e8, "Ei_eV": 0.0, "Ek_eV": 3.123, "g_i": 2.0, "g_k": 2.0,
+            "accuracy": "A", "unc": 0.03, "boltzmann_ok": True,
+        },
+    ]
+    df_lines = pd.DataFrame(rows)
+    dict_ref_2d = np.full((len(det_wl), 4), 500.0)  # Also test 2D defensive collapse
+    compositions = {"Alloy1": {"Al": 50.0, "Cu": 49.9, "Ca": 0.1}}
+    cond = {"Alloy1": make_mock_conditioned(det_wl, mean_counts=2000.0, sigma=10.0)}
+
+    rois = build_catalogue(
+        family="TestSep",
+        compositions=compositions,
+        model_lines=df_lines,
+        dictionary_ref=dict_ref_2d,
+        conditioned=cond,
+        detector_wavelengths=det_wl,
+    )
+    all_wls = [ml["wlNm"] for r in rois for ml in r.model_lines]
+    assert any(abs(w - 396.152) < 0.05 for w in all_wls), "Major element Al 396.152 nm must be exempted from Ca II mask"
+    assert not any(abs(w - 396.847) < 0.05 for w in all_wls), "Minor Ca II 396.847 nm must remain masked"
+    prone_rois = [r for r in rois if r.self_absorption_prone]
+    thin_resp_rois = [r for r in rois if r.used_in_response_fit]
+    assert any(abs(ml["wlNm"] - 510.554) < 0.05 for r in prone_rois for ml in r.model_lines), "Cu 510.554 nm must survive as prone ROI"
+    assert len(thin_resp_rois) >= 1, "Adjacent thin ROI must survive separately"
+    # Channel disjointness across all ROIs
+    all_ch = [c for r in rois for c in r.channel_indices]
+    assert len(all_ch) == len(set(all_ch))
+
+

@@ -7,7 +7,7 @@ Evaluates:
    with split metrics for:
    - calibration points (points 1-4 per material),
    - held-out spatial point (point_5 / last CSV per material), and
-   - uncalibrated grades (e.g., 555, 556).
+   - uncalibrated grades (e.g., 473, 556).
 3. Peak-intensity vs. certified wt% scaling validation (peakScalingValidation +
    element_peak_scaling.csv) for Cr, Pb, Cu, Ni, and Mn diagnostic lines.
 """
@@ -94,7 +94,7 @@ CANONICAL_METRIC_KEYS: Tuple[str, ...] = (
     "reduced_chi2",
 )
 
-DEFAULT_UNCALIBRATED_GRADES: Tuple[str, ...] = ("555", "556")
+DEFAULT_UNCALIBRATED_GRADES: Tuple[str, ...] = ("473", "556")
 DEFAULT_PEAK_HALF_WIDTH_NM: float = 0.60
 EPSILON: float = 1e-12
 
@@ -1464,7 +1464,7 @@ def generate_synthetic_match_report(
     Emits canonical metrics across:
       - calibration_points (points 1-4 per material),
       - heldout_point_5 (5th/last spatial point CSV per material), and
-      - uncalibrated_grades (555, 556 by default),
+      - uncalibrated_grades (473, 556 by default),
     plus peakScalingValidation & element_peak_scaling.csv for Cr, Pb, Cu, Ni, and Mn.
     """
     meas_root = Path(measured_dir)
@@ -1703,7 +1703,7 @@ def main() -> None:
         "--uncalibrated-grades",
         nargs="*",
         default=list(DEFAULT_UNCALIBRATED_GRADES),
-        help="Material grades treated as uncalibrated holdouts (default: 555 556)",
+        help="Material grades treated as uncalibrated holdouts (default: 473 556)",
     )
     parser.add_argument(
         "--se-size",

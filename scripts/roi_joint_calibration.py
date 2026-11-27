@@ -98,26 +98,28 @@ def reduce_knots_against_gap(
     centers: np.ndarray,
     span: Tuple[float, float],
     initial_k: int = 5,
+    min_k: int = 4,
 ) -> Tuple[int, bool]:
-    """Reduce knot count K down to 4 until knot spacing >= 1.5 * widest gap (R7).
+    """Reduce knot count K down to min_k (>= 4) until knot spacing >= 1.5 * widest gap (R7).
     
     Returns (K, gap_flag).
     """
+    eff_min_k = max(4, min(int(min_k), int(initial_k)))
     sorted_centers = np.sort(np.asarray(centers, dtype=np.float64))
     if len(sorted_centers) < 2:
-        return 4, False
+        return eff_min_k, False
 
     gaps = sorted_centers[1:] - sorted_centers[:-1]
     widest_gap = float(np.max(gaps))
 
     span_width = float(span[1] - span[0])
-    for k in range(initial_k, 3, -1):
+    for k in range(int(initial_k), eff_min_k - 1, -1):
         spacing = span_width / (k - 3)
         if spacing >= 1.5 * widest_gap:
             return k, False
 
-    # Could not meet gap condition even at K=4
-    return 4, True
+    # Could not meet gap condition even at eff_min_k
+    return eff_min_k, True
 
 
 def compute_sub_bin_variances(
@@ -431,60 +433,90 @@ def run_joint_solver(
     tol_phi: float = 1e-6,
     composition_scale_verified: bool = False,
     block_a_ridge: float = 0.02,
+    rois_by_family: Optional[Dict[str, List[RoiWindow]]] = None,
+    initial_k: int = 5,
+    min_k: int = 4,
 ) -> CalibrationResult:
     """Run the 3-start alternating joint calibration solver (R7)."""
     det_wl = np.asarray(detector_wavelengths, dtype=np.float64)
 
-    # 1. Collect response set sub-bins
-    response_sub_bins: List[Dict[str, Any]] = []
-    for r in rois:
-        if r.used_in_response_fit:
-            for sb_chans in r.sub_bins:
-                sb_wls = det_wl[sb_chans]
-                response_sub_bins.append({
-                    "roi_id": r.roi_id,
-                    "channels": sb_chans,
-                    "model_lines": r.model_lines,
-                    "center_wl": float(np.mean(sb_wls)),
-                })
+    def _collect_response_sub_bins(roi_list: List[RoiWindow]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for r in roi_list:
+            if r.used_in_response_fit:
+                for sb_chans in r.sub_bins:
+                    sb_wls = det_wl[sb_chans]
+                    out.append({
+                        "roi_id": r.roi_id,
+                        "channels": sb_chans,
+                        "model_lines": r.model_lines,
+                        "center_wl": float(np.mean(sb_wls)),
+                    })
+        return out
 
-    if not response_sub_bins:
+    mat_names = list(conditioned.keys())
+
+    # 1. Build family-scoped response sub-bins per material (backward-compatible with flat rois)
+    flat_resp_sbs = _collect_response_sub_bins(rois)
+    fam_tagged_rois_present = any(bool(getattr(r, "family", "")) for r in rois)
+
+    resp_sbs_by_mat: Dict[str, List[Dict[str, Any]]] = {}
+    all_resp_centers_list: List[float] = []
+    all_resp_channels: List[int] = []
+    for m in mat_names:
+        fam = material_families.get(m, "")
+        if rois_by_family is not None and fam in rois_by_family:
+            m_sbs = _collect_response_sub_bins(rois_by_family[fam])
+        elif fam_tagged_rois_present and fam:
+            fam_rois = [
+                r for r in rois
+                if (not getattr(r, "family", "")) or (getattr(r, "family", "") == fam)
+            ]
+            m_sbs = _collect_response_sub_bins(fam_rois)
+            if not m_sbs:
+                m_sbs = flat_resp_sbs
+        else:
+            m_sbs = flat_resp_sbs
+        resp_sbs_by_mat[m] = m_sbs
+        for sb in m_sbs:
+            all_resp_centers_list.append(sb["center_wl"])
+            all_resp_channels.extend(sb["channels"])
+
+    if not all_resp_centers_list:
         raise ValueError("No response sub-bins available for joint calibration")
 
-    # Determine response span and knot reduction
-    sb_centers = np.array([sb["center_wl"] for sb in response_sub_bins])
-    all_resp_channels = [ch for sb in response_sub_bins for ch in sb["channels"]]
+    # Determine response span and knot reduction across unique sub-bin centers
+    sb_centers = np.unique(np.asarray(all_resp_centers_list, dtype=np.float64))
     span = (float(det_wl[min(all_resp_channels)]), float(det_wl[max(all_resp_channels)]))
 
-    k_coeffs, gap_flag = reduce_knots_against_gap(sb_centers, span, initial_k=5)
+    k_coeffs, gap_flag = reduce_knots_against_gap(
+        sb_centers, span, initial_k=int(initial_k), min_k=int(min_k)
+    )
     basis = CubicBSplineBasis(k_coeffs=k_coeffs, span=span)
 
-    # Precompute sub-bin statistics per material
-    mat_names = list(conditioned.keys())
     # Count calibrated materials per family for 1 / n_f weighting
     fam_mat_counts: Dict[str, int] = {}
     for m in mat_names:
         f = material_families.get(m, "DefaultFamily")
         fam_mat_counts[f] = fam_mat_counts.get(f, 0) + 1
 
+    # Precompute sub-bin statistics per material (strictly on each material's own family ROIs)
     mat_sub_data: Dict[str, List[Dict[str, Any]]] = {}
     for m in mat_names:
         cond = conditioned[m]
-        # Calculate dark std from unlit channels
         if cond.lit_mask is not None and not np.all(cond.lit_mask):
             unlit_sig = cond.sigma_mean[~cond.lit_mask]
             dark_std = float(np.median(unlit_sig)) if len(unlit_sig) > 0 else 30.0
         else:
             dark_std = 30.0
 
-        # Use baseline-subtracted preprocessed_mean consistently across all calibration stages (TRACK-CORE-02A)
         y_spec = (
             cond.preprocessed_mean
             if getattr(cond, "preprocessed_mean", None) is not None
             else cond.mean_spectrum
         )
         sb_list = []
-        for sb in response_sub_bins:
+        for sb in resp_sbs_by_mat[m]:
             chans = sb["channels"]
             var_info = compute_sub_bin_variances(
                 channels=chans,
@@ -494,7 +526,6 @@ def run_joint_solver(
                 model_error_fraction=model_error_fraction,
                 dark_std=dark_std,
             )
-            # Flux-weighted center wavelength on baseline-subtracted spectrum
             y_meas = y_spec[chans]
             sum_y = np.sum(y_meas)
             if sum_y > 0:
@@ -514,7 +545,11 @@ def run_joint_solver(
     B_det = basis.evaluate(det_wl)
     B_sb_all = basis.evaluate(sb_centers)
     B_mat_by_mat: Dict[str, np.ndarray] = {
-        m: basis.evaluate(np.array([sb["center_wl"] for sb in mat_sub_data[m]], dtype=np.float64))
+        m: (
+            basis.evaluate(np.array([sb["center_wl"] for sb in mat_sub_data[m]], dtype=np.float64))
+            if mat_sub_data[m]
+            else np.zeros((0, k_coeffs), dtype=np.float64)
+        )
         for m in mat_names
     }
 
@@ -525,14 +560,20 @@ def run_joint_solver(
         weights_dict: Dict[str, np.ndarray],
         beta_vec: np.ndarray,
         v_bar_ref: float,
+        active_mask: Optional[Dict[Tuple[str, int], bool]] = None,
     ) -> float:
         huber_sum = 0.0
         for m in mat_names:
             D_m = dictionary[m]
             w_m = weights_dict[m]
             sb_list = mat_sub_data[m]
+            if not sb_list:
+                continue
+            n_f = float(fam_mat_counts.get(material_families.get(m, "DefaultFamily"), 1))
             r_centers = np.exp(B_mat_by_mat[m] @ beta_vec)
             for b_idx, sb_info in enumerate(sb_list):
+                if active_mask is not None and not active_mask.get((m, b_idx), False):
+                    continue
                 chans = sb_info["channels"]
                 Y_mb = sb_info["Y"]
                 sig_mb = sb_info["sigma"]
@@ -540,14 +581,14 @@ def run_joint_solver(
                 M_mb = float(r_centers[b_idx]) * a_mb
                 abs_u = abs((Y_mb - M_mb) / sig_mb)
                 if abs_u <= c_huber:
-                    huber_sum += 0.5 * abs_u ** 2
+                    huber_sum += (0.5 * abs_u ** 2) / n_f
                 else:
-                    huber_sum += c_huber * abs_u - 0.5 * c_huber ** 2
-        phi_reg_val = mu_r * v_bar_ref * float(np.sum((D2_mat @ beta_vec) ** 2))
+                    huber_sum += (c_huber * abs_u - 0.5 * c_huber ** 2) / n_f
+        phi_reg_val = 0.5 * mu_r * v_bar_ref * float(np.sum((D2_mat @ beta_vec) ** 2))
         return float(huber_sum + phi_reg_val)
 
     def run_single_start(initial_beta: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray], float, int, bool, List[float], List[np.ndarray]]:
-        """Execute alternating loop for one starting point with monotone backtracking & frozen Block B mask."""
+        """Execute alternating loop for one starting point with aligned monotone backtracking."""
         beta = initial_beta.copy()
         prev_log_r = B_sb_all @ beta
         prev_phi = 1e18
@@ -561,17 +602,21 @@ def run_joint_solver(
         frozen_block_b_mask: Optional[Dict[Tuple[str, int], bool]] = None
         v_bar_obj: Optional[float] = None
         phi_total = 1e18
+        consecutive_rejects = 0
 
         for iteration in range(1, max_iter + 1):
             # Compute current response on detector
             r_det = np.exp(B_det @ beta)
 
-            # Block A: solve plasma weights for each material with mild interior Te prior
+            # Block A: solve plasma weights for each material on its own family ROIs
             for m in mat_names:
                 D_m = dictionary[m]
                 sb_list = mat_sub_data[m]
                 n_bins = len(sb_list)
                 n_states = D_m.shape[1]
+                if n_bins == 0:
+                    current_weights[m] = np.zeros(n_states, dtype=np.float64)
+                    continue
                 m_te_mult = (
                     te_reg_mult
                     if (te_reg_mult is not None and len(te_reg_mult) == n_states)
@@ -585,13 +630,13 @@ def run_joint_solver(
 
                 for b_idx, sb_info in enumerate(sb_list):
                     chans = sb_info["channels"]
-                    # A_m[b, j] = sum_{p in b} r_p * D_m[p, j]
                     A_m[b_idx, :] = np.sum(r_det[chans, np.newaxis] * D_m[chans, :], axis=0)
                     Y_m[b_idx] = sb_info["Y"]
                     sigma_m[b_idx] = sb_info["sigma"]
                     meas_sig_m[b_idx] = sb_info["meas_sigma_sub"]
 
                 active_rows = (Y_m > 3.0 * meas_sig_m) & (np.max(A_m, axis=1) > 1e-12)
+
                 if int(np.sum(active_rows)) >= 2:
                     w_m = solve_block_a(
                         A_m[active_rows],
@@ -612,10 +657,11 @@ def run_joint_solver(
                     )
                 current_weights[m] = w_m
 
-            # Block B: assemble log-ratios and weights across all materials
+            # Block B: assemble log-ratios and weights across each material's own family ROIs
             b_centers_list: List[float] = []
             rho_list: List[float] = []
             weights_list: List[float] = []
+            cur_active_mask: Dict[Tuple[str, int], bool] = {}
 
             if iteration == 2 and frozen_block_b_mask is None:
                 frozen_block_b_mask = {}
@@ -624,6 +670,8 @@ def run_joint_solver(
                 D_m = dictionary[m]
                 w_m = current_weights[m]
                 sb_list = mat_sub_data[m]
+                if not sb_list:
+                    continue
                 n_f = fam_mat_counts.get(material_families.get(m, "DefaultFamily"), 1)
                 r_centers_m = np.exp(B_mat_by_mat[m] @ beta)
 
@@ -633,11 +681,9 @@ def run_joint_solver(
                     sig_mb = sb_info["sigma"]
                     sig_meas = sb_info["meas_sigma_sub"]
 
-                    # a_{m, b} = sum_{p in b} (D_m w_m)_p
                     a_mb = float(np.sum((D_m[chans, :] @ w_m)))
                     M_mb = float(r_centers_m[b_idx]) * a_mb
 
-                    # Residual and Huber weight
                     u_mb = (Y_mb - M_mb) / sig_mb
                     abs_u = abs(u_mb)
                     h_weight = 1.0 if abs_u <= c_huber else (c_huber / abs_u)
@@ -655,9 +701,9 @@ def run_joint_solver(
                             and (a_mb > 1e-12)
                         )
 
+                    cur_active_mask[(m, b_idx)] = include_sb
                     if include_sb:
                         rho_val = float(np.log(Y_mb / a_mb))
-                        # Chain-rule Fisher weight uses min(Y, M) so missing-line outliers cannot explode (Y/sigma)^2
                         eff_signal = min(Y_mb, M_mb)
                         v_val = (1.0 / n_f) * ((eff_signal / sig_mb) ** 2) * h_weight
 
@@ -665,21 +711,22 @@ def run_joint_solver(
                         rho_list.append(rho_val)
                         weights_list.append(v_val)
 
+            eval_mask = frozen_block_b_mask if (iteration >= 2 and frozen_block_b_mask is not None) else cur_active_mask
+
             v_bar_cur = float(np.mean(weights_list)) if weights_list else 1.0
             phi_prev_for_v = prev_phi
             if v_bar_obj is None:
                 v_bar_obj = v_bar_cur
             elif iteration == 2 and prev_weights:
-                # Only update objective scaling at iteration 2 if it preserves monotonicity
-                phi_prev_rescaled = _eval_objective(prev_weights, beta, v_bar_cur)
+                phi_prev_rescaled = _eval_objective(prev_weights, beta, v_bar_cur, active_mask=eval_mask)
                 if phi_prev_rescaled <= prev_phi + 1e-6:
                     v_bar_obj = v_bar_cur
                     phi_prev_for_v = phi_prev_rescaled
 
-            phi_after_a = _eval_objective(current_weights, beta, v_bar_obj)
+            phi_after_a = _eval_objective(current_weights, beta, v_bar_obj, active_mask=eval_mask)
             if iteration > 1 and phi_after_a > prev_phi + 1e-6 and prev_weights:
                 current_weights = {m: w.copy() for m, w in prev_weights.items()}
-                phi_after_a = phi_prev_for_v
+                phi_after_a = min(phi_prev_for_v, _eval_objective(current_weights, beta, v_bar_obj, active_mask=eval_mask))
 
             if not b_centers_list:
                 phi_total = phi_after_a
@@ -691,7 +738,7 @@ def run_joint_solver(
             rho_arr = np.array(rho_list, dtype=np.float64)
             v_arr = np.array(weights_list, dtype=np.float64)
 
-            # Solve Block B and recover pre-gauge beta_raw so backtracking can damp monotonically
+            # Solve Block B for gauge-centered proposal beta_prop and its subtracted gauge_prop
             beta_prop, gauge_prop = solve_block_b(
                 basis=basis,
                 sub_bin_centers=b_centers_arr,
@@ -700,11 +747,11 @@ def run_joint_solver(
                 mu_r=mu_r,
                 return_gauge=True,
             )
-            beta_raw_prop = beta_prop + gauge_prop
-            B_act = basis.evaluate(b_centers_arr)
-            sum_v_act = float(np.sum(v_arr))
 
-            # Monotonicity/backtracking guard on objective_phi: phi_{t+1} <= phi_t + 1e-6
+            # Gauge-centered monotone backtracking on aligned active-set objective_phi:
+            # At alpha=0: (beta_try, w_try) == (beta, current_weights) -> phi_try == phi_after_a continuously.
+            # At alpha=1: r_try * (D @ w_try) == exp(B @ (beta_prop + gauge_prop)) * (D @ w),
+            # preserving exact gauge invariance w_m <- w_m * exp(alpha * gauge_prop).
             phi_cap = phi_after_a if iteration == 1 else min(phi_after_a, prev_phi)
             accepted = False
             beta_next = beta.copy()
@@ -712,20 +759,11 @@ def run_joint_solver(
             phi_next = phi_after_a
             accepted_alpha = 0.0
 
-            for alpha in (1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125):
-                beta_raw_try = beta + alpha * (beta_raw_prop - beta)
-                log_r_try = B_act @ beta_raw_try
-                g_try = (
-                    float(np.sum(v_arr * log_r_try) / sum_v_act)
-                    if sum_v_act > 0
-                    else float(np.mean(log_r_try))
-                )
-                beta_try = beta_raw_try - g_try
-                # Gauge invariance: beta <- beta_raw - g_try scales r by exp(-g_try),
-                # so w_m must scale by exp(+g_try) = 1 / exp(-g_try) to keep r * D * w invariant.
-                gauge_scale = float(np.exp(g_try))
+            for alpha in (1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125):
+                beta_try = (1.0 - alpha) * beta + alpha * beta_prop
+                gauge_scale = float(np.exp(alpha * gauge_prop))
                 w_try = {m: w * gauge_scale for m, w in current_weights.items()}
-                phi_try = _eval_objective(w_try, beta_try, v_bar_obj)
+                phi_try = _eval_objective(w_try, beta_try, v_bar_obj, active_mask=eval_mask)
                 if phi_try <= phi_cap + 1e-6:
                     beta_next = beta_try
                     w_next = w_try
@@ -735,9 +773,12 @@ def run_joint_solver(
                     break
 
             if not accepted:
+                consecutive_rejects += 1
                 beta_next = beta.copy()
                 w_next = current_weights
                 phi_next = phi_after_a
+            else:
+                consecutive_rejects = 0
 
             beta = beta_next
             current_weights = w_next
@@ -751,8 +792,8 @@ def run_joint_solver(
             rel_delta_phi = abs(phi_total - prev_phi) / max(prev_phi, 1e-9)
 
             if (
-                (max_delta_log_r < tol_log_r and rel_delta_phi < tol_phi and iteration >= 2)
-                or (accepted_alpha == 0.0 and iteration >= 2)
+                (max_delta_log_r < tol_log_r and rel_delta_phi < tol_phi and iteration >= 3)
+                or (consecutive_rejects >= 4 and iteration >= 6)
             ):
                 converged = True
                 break
@@ -938,10 +979,11 @@ def solve_family_plasma(
     ne_grid: Optional[List[float]] = None,
     l2_reg: float = 0.02,
     te_edge_multiplier: float = 2.5,
+    te_max: Optional[float] = None,
 ) -> Tuple[np.ndarray, Dict[str, float]]:
     """R8.1: Solve family-shared plasma weights w_f >= 0 and per-material scales alpha_m > 0.
     
-    Excludes prone sub-bins from fitting. Alternates between:
+    Excludes prone sub-bins and zero-model-flux sub-bins from fitting. Alternates between:
     1. Stacked NNLS across materials for shared w_f >= 0 (with optional mild interior Te prior)
     2. Closed-form weighted least squares for alpha_m > 0
     """
@@ -971,21 +1013,41 @@ def solve_family_plasma(
             ne_grid=ne_grid,
             l2_reg=l2_reg,
             te_edge_multiplier=te_edge_multiplier,
+            te_max=te_max,
         )
 
     mat_names = sorted(mat_sub_data.keys())
-    # Exclude prone sub-bins
+    # Exclude prone sub-bins and zero-model-flux sub-bins (max(|A_row|) <= 1e-12)
     filtered_data = {
-        m: [sb for sb in mat_sub_data[m] if not sb.get("is_prone", False)]
+        m: [
+            sb for sb in mat_sub_data[m]
+            if (not sb.get("is_prone", False))
+            and float(np.max(np.abs(np.asarray(sb["A_row"], dtype=np.float64)))) > 1e-12
+        ]
         for m in mat_names
     }
 
     # Initialize per-material scales
     scales = {m: 1.0 for m in mat_names}
-    w_fam = np.zeros(n_states, dtype=np.float64)
-    te_mult = build_te_interior_reg_multipliers(
-        te_grid, ne_grid, int(n_states), edge_multiplier=te_edge_multiplier
+    n_states_int = int(n_states)
+    w_fam = np.zeros(n_states_int, dtype=np.float64)
+
+    # Optional physical Te upper-bound state mask (e.g., te_max=1.5 eV)
+    allowed_cols = np.arange(n_states_int, dtype=np.int64)
+    if te_max is not None and te_grid and len(te_grid) > 0:
+        n_ne_eff = len(ne_grid) if (ne_grid and len(ne_grid) > 0) else 1
+        if len(te_grid) * n_ne_eff == n_states_int:
+            cand_cols = np.array(
+                [j for j in range(n_states_int) if float(te_grid[j // n_ne_eff]) <= float(te_max) + 1e-9],
+                dtype=np.int64,
+            )
+            if len(cand_cols) > 0:
+                allowed_cols = cand_cols
+
+    te_mult_full = build_te_interior_reg_multipliers(
+        te_grid, ne_grid, n_states_int, edge_multiplier=te_edge_multiplier
     )
+    te_mult = te_mult_full[allowed_cols] if te_mult_full is not None else None
 
     for sweep in range(max_sweeps):
         prev_scales = scales.copy()
@@ -996,7 +1058,7 @@ def solve_family_plasma(
         for m in mat_names:
             alpha_m = scales[m]
             for sb in filtered_data[m]:
-                A_row = np.asarray(sb["A_row"], dtype=np.float64)
+                A_row = np.asarray(sb["A_row"], dtype=np.float64)[allowed_cols]
                 Y_val = float(sb["Y"])
                 sig_val = max(float(sb.get("sigma", 1.0)), 1e-6)
                 row_list.append((alpha_m * A_row) / sig_val)
@@ -1014,15 +1076,18 @@ def solve_family_plasma(
             X_scaled = X_mat / col_norms
             reg_mat = np.diag(np.sqrt(l2_reg) * te_mult)
             X_aug = np.vstack([X_scaled, reg_mat])
-            y_aug = np.concatenate([y_vec, np.zeros(int(n_states), dtype=np.float64)])
+            y_aug = np.concatenate([y_vec, np.zeros(len(allowed_cols), dtype=np.float64)])
             w_scaled, _ = nnls(X_aug, y_aug)
-            w_fam = w_scaled / col_norms
+            w_sub = w_scaled / col_norms
         else:
             col_scales = np.max(np.abs(X_mat), axis=0)
             col_scales[col_scales == 0] = 1.0
             X_scaled = X_mat / col_scales
             w_scaled, _ = nnls(X_scaled, y_vec)
-            w_fam = w_scaled / col_scales
+            w_sub = w_scaled / col_scales
+
+        w_fam = np.zeros(n_states_int, dtype=np.float64)
+        w_fam[allowed_cols] = w_sub
 
         # Step 2: Closed-form WLS for alpha_m
         for m in mat_names:
@@ -1109,15 +1174,11 @@ def reduce_zones_to_num_zones(
 
     phi_full = max(eval_phi(initial_weights), 1e-12)
 
-    had_subthreshold = bool(np.any((initial_weights > 0.0) & (initial_weights <= 1e-6)))
-    current_w = np.where(initial_weights > 1e-6, initial_weights, 0.0).astype(np.float64)
-    active_indices = [int(j) for j in np.where(current_w > 1e-6)[0]]
-
     # Pre-extract A and Y for non-prone sub-bins
     valid_sbs = [sb for sb in sub_data if not sb.get("is_prone", False)]
     if not valid_sbs:
-        current_w = np.where(current_w > 1e-6, current_w, 0.0)
-        return current_w, 1.0
+        w_pos = np.where(np.asarray(initial_weights, dtype=np.float64) > 0.0, initial_weights, 0.0)
+        return w_pos, 1.0
 
     A_all = np.array([sb["A_row"] for sb in valid_sbs], dtype=np.float64)
     Y_all = np.array([sb["Y"] for sb in valid_sbs], dtype=np.float64)
@@ -1126,38 +1187,58 @@ def reduce_zones_to_num_zones(
     A_weighted = A_all / sig_all[:, np.newaxis]
     y_weighted = Y_all / sig_all
 
-    def _refit_on_support(indices: List[int]) -> np.ndarray:
+    def _prune_by_emitted_flux(w_vec: np.ndarray, min_flux_frac: float = 1e-6) -> Tuple[np.ndarray, List[int], bool]:
+        """Prune strictly by emitted flux fraction flux_j > min_flux_frac * sum(flux) and w_j > 0."""
+        w_arr = np.where(np.asarray(w_vec, dtype=np.float64) > 0.0, w_vec, 0.0).astype(np.float64)
+        col_flux_sums = np.sum(np.maximum(A_all, 0.0), axis=0)
+        emitted_flux = col_flux_sums * w_arr
+        total_flux = float(np.sum(emitted_flux))
+        if total_flux <= 0.0:
+            # Fallback if A_all is all-zero: keep strictly positive weights relative to sum(w)
+            w_sum = float(np.sum(w_arr))
+            if w_sum <= 0.0:
+                return np.zeros_like(w_arr), [], False
+            keep = (w_arr > 0.0) & (w_arr > min_flux_frac * w_sum)
+        else:
+            keep = (w_arr > 0.0) & (emitted_flux > min_flux_frac * total_flux)
+        pruned_any = bool(np.any((w_arr > 0.0) & (~keep)))
+        out = np.where(keep, w_arr, 0.0)
+        idxs = [int(j) for j in np.where(keep)[0]]
+        return out, idxs, pruned_any
+
+    current_w, active_indices, had_subthreshold = _prune_by_emitted_flux(initial_weights)
+
+    def _refit_on_support(indices: List[int]) -> Tuple[np.ndarray, List[int]]:
         out_w = np.zeros_like(initial_weights, dtype=np.float64)
         if not indices:
-            return out_w
+            return out_w, []
         A_sub = A_weighted[:, indices]
         col_scale = np.max(np.abs(A_sub), axis=0)
         col_scale[col_scale == 0] = 1.0
         w_sub_scaled, _ = nnls(A_sub / col_scale, y_weighted)
         w_sub = w_sub_scaled / col_scale
         for idx, k in enumerate(indices):
-            if w_sub[idx] > 1e-6:
+            if w_sub[idx] > 0.0:
                 out_w[k] = w_sub[idx]
-        return out_w
+        pruned_w, kept_idxs, _ = _prune_by_emitted_flux(out_w)
+        return pruned_w, kept_idxs
 
     if had_subthreshold and active_indices and len(active_indices) <= num_zones:
-        current_w = _refit_on_support(active_indices)
-        active_indices = [int(j) for j in np.where(current_w > 1e-6)[0]]
+        current_w, active_indices = _refit_on_support(active_indices)
 
     while len(active_indices) > num_zones:
-        # Calculate contribution for each active state
+        # Calculate emitted flux contribution for each active state
         contributions = {}
         for j in active_indices:
             contributions[j] = float(np.sum(A_all[:, j] * current_w[j]))
 
-        # State with smallest contribution
+        # State with smallest emitted flux contribution
         min_j = min(contributions.keys(), key=lambda j: contributions[j])
         active_indices.remove(min_j)
 
-        current_w = _refit_on_support(active_indices)
-        active_indices = [int(j) for j in np.where(current_w > 1e-6)[0]]
+        current_w, active_indices = _refit_on_support(active_indices)
 
-    current_w = np.where(current_w > 1e-6, current_w, 0.0)
+    current_w, _, _ = _prune_by_emitted_flux(current_w)
     phi_reduced = eval_phi(current_w)
     penalty = max(1.0, float(phi_reduced / phi_full))
     return current_w, penalty
@@ -1204,13 +1285,25 @@ def scan_absorption(
         v_vec: np.ndarray,
         base_w: Optional[np.ndarray] = None,
         cool_idx: Optional[int] = None,
+        hot_flux_unit: Optional[float] = None,
+        cool_flux_unit: Optional[float] = None,
     ) -> bool:
-        if float(v_vec[0]) <= 0.0 or float(v_vec[1]) <= 0.0:
+        """Gate on V_hot > 0, V_cool > 0, and each active zone's emitted flux fraction >= 1e-3."""
+        v_hot = float(v_vec[0])
+        v_cool = float(v_vec[1])
+        if v_hot <= 0.0 or v_cool <= 0.0:
             return False
+        if hot_flux_unit is not None and cool_flux_unit is not None:
+            flux_hot = float(hot_flux_unit) * v_hot
+            flux_cool = float(cool_flux_unit) * v_cool
+            flux_tot = flux_hot + flux_cool
+            if flux_tot <= 0.0:
+                return False
+            return (flux_hot / flux_tot >= min_zone_vf) and (flux_cool / flux_tot >= min_zone_vf)
         if base_w is not None and cool_idx is not None:
             cand_w = _apply_v_to_weights(base_w, v_vec, cool_idx)
             w_tot = float(np.sum(cand_w))
-            if w_tot <= 1e-12:
+            if w_tot <= 0.0:
                 return False
             cool_vf = float(cand_w[cool_idx]) / w_tot
             hot_vf = float(w_tot - cand_w[cool_idx]) / w_tot
@@ -1220,10 +1313,10 @@ def scan_absorption(
                 if float(base_w[j]) > 0.0 and (float(cand_w[j]) / w_tot) < min_zone_vf:
                     return False
             return True
-        v_sum = float(v_vec[0]) + float(v_vec[1])
-        if v_sum <= 1e-12:
+        v_sum = v_hot + v_cool
+        if v_sum <= 0.0:
             return False
-        return (float(v_vec[0]) / v_sum >= min_zone_vf) and (float(v_vec[1]) / v_sum >= min_zone_vf)
+        return (v_hot / v_sum >= min_zone_vf) and (v_cool / v_sum >= min_zone_vf)
 
     # Mode 1: Channel-exact RTE evaluation directly from full-spectrum dictionary & sub_bins
     if "dictionary" in kwargs and kwargs.get("dictionary") is not None and kwargs.get("sub_bins") is not None:
@@ -1288,7 +1381,9 @@ def scan_absorption(
                 cool_sb_list.append(float(np.sum(rc[sb_idx])))
         cool_sb_all = np.asarray(cool_sb_list, dtype=np.float64)
 
-        def _eval_k_exact(k_val: float) -> Tuple[float, float, np.ndarray]:
+        cool_flux_unit_m1 = float(np.sum(np.maximum(cool_sb_all, 0.0)))
+
+        def _eval_k_exact(k_val: float) -> Tuple[float, float, np.ndarray, float]:
             hot_sb_list: List[float] = []
             kf = float(k_val)
             for hot_ch, _, d_tilde_cool_ch, resp_m, sb_arrays in mat_cache:
@@ -1296,13 +1391,17 @@ def scan_absorption(
                 for sb_idx in sb_arrays:
                     hot_sb_list.append(float(np.sum(att_hot[sb_idx])))
             hot_sb_all = np.asarray(hot_sb_list, dtype=np.float64)
+            hot_flux_unit = float(np.sum(np.maximum(hot_sb_all, 0.0)))
             # Joint scale-compensated (V_hot, V_cool) refit across prone + thin sub-bins via Huber IRLS
             w_irls = np.ones(len(Y_all), dtype=np.float64)
             v_sol = np.zeros(2, dtype=np.float64)
             for _ in range(3):
                 eff_sig = sig_all / np.sqrt(np.maximum(w_irls, 1e-6))
                 X = np.column_stack([hot_sb_all / eff_sig, cool_sb_all / eff_sig])
-                v_sol, _ = nnls(X, Y_all / eff_sig)
+                col_sc = np.max(np.abs(X), axis=0)
+                col_sc = np.where(col_sc > 1e-12, col_sc, 1.0)
+                v_sc, _ = nnls(X / col_sc, Y_all / eff_sig)
+                v_sol = v_sc / col_sc
                 pred_tmp = hot_sb_all * v_sol[0] + cool_sb_all * v_sol[1]
                 u_tmp = np.abs((Y_all - pred_tmp) / sig_all)
                 w_irls = np.where(u_tmp <= c_huber, 1.0, c_huber / np.maximum(u_tmp, 1e-12))
@@ -1312,9 +1411,9 @@ def scan_absorption(
             huber_vec = np.where(u <= c_huber, 0.5 * u ** 2, c_huber * u - 0.5 * c_huber ** 2)
             phi_total = float(np.sum(huber_vec))
             phi_prone = float(np.sum(huber_vec[is_prone])) if has_prone else phi_total
-            return phi_total, phi_prone, v_sol
+            return phi_total, phi_prone, v_sol, hot_flux_unit
 
-        phi_zero, phi_prone_zero, v_zero = _eval_k_exact(0.0)
+        phi_zero, phi_prone_zero, v_zero, _ = _eval_k_exact(0.0)
         best_k = 0.0
         min_phi = phi_zero
         best_phi_prone = phi_prone_zero
@@ -1324,8 +1423,14 @@ def scan_absorption(
             kf = float(k)
             if kf <= 0.0:
                 continue
-            phi_k, phi_prone_k, v_k = _eval_k_exact(kf)
-            if not _is_valid_absorbing_zones(v_k, reduced_weights, coolest_idx):
+            phi_k, phi_prone_k, v_k, hot_flux_k = _eval_k_exact(kf)
+            if not _is_valid_absorbing_zones(
+                v_k,
+                reduced_weights,
+                coolest_idx,
+                hot_flux_unit=hot_flux_k,
+                cool_flux_unit=cool_flux_unit_m1,
+            ):
                 continue
             if phi_k < min_phi:
                 min_phi = phi_k
@@ -1343,10 +1448,14 @@ def scan_absorption(
         if best_k <= 0.0 or not (joint_rel_imp or prone_rel_imp):
             best_k = 0.0
             updated_weights = reduced_weights.copy()
+            final_phi = phi_zero
         else:
             updated_weights = _apply_v_to_weights(reduced_weights, best_v, coolest_idx)
+            final_phi = min_phi
 
         k_flag = bool(abs(best_k - 8.0) < 1e-2 or best_k >= 7.95)
+        if kwargs.get("return_phi", False):
+            return best_k, k_flag, updated_weights, float(final_phi), v_zero
         if return_weights:
             return best_k, k_flag, updated_weights
         return best_k, k_flag
@@ -1420,18 +1529,23 @@ def scan_absorption(
         d_tilde_cool = d_cool / max_cool
 
     has_prone = bool(np.any(is_prone))
+    cool_flux_unit_m3 = float(np.sum(np.maximum(d_cool, 0.0)))
 
-    def eval_k(k_val: float) -> Tuple[float, float, np.ndarray]:
+    def eval_k(k_val: float) -> Tuple[float, float, np.ndarray, float]:
         # Match apply_multi_zone_rte 1:1: cool shell attenuates hot core emission
         # I = V_hot * (d_hot * exp(-k * d_tilde_cool)) + V_cool * d_cool
         attenuation = np.exp(-float(k_val) * d_tilde_cool)
         att_hot = d_hot * attenuation
+        hot_flux_unit = float(np.sum(np.maximum(att_hot, 0.0)))
         w_irls = np.ones(len(Y_all), dtype=np.float64)
         V = np.zeros(2, dtype=np.float64)
         for _ in range(3):
             eff_sig = sig_all / np.sqrt(np.maximum(w_irls, 1e-6))
             X = np.column_stack([att_hot / eff_sig, d_cool / eff_sig])
-            V, _ = nnls(X, Y_all / eff_sig)
+            col_sc = np.max(np.abs(X), axis=0)
+            col_sc = np.where(col_sc > 1e-12, col_sc, 1.0)
+            v_sc, _ = nnls(X / col_sc, Y_all / eff_sig)
+            V = v_sc / col_sc
             pred_tmp = att_hot * V[0] + d_cool * V[1]
             u_tmp = np.abs((Y_all - pred_tmp) / sig_all)
             w_irls = np.where(u_tmp <= c_huber, 1.0, c_huber / np.maximum(u_tmp, 1e-12))
@@ -1441,9 +1555,9 @@ def scan_absorption(
         huber_vec = np.where(u <= c_huber, 0.5 * u ** 2, c_huber * u - 0.5 * c_huber ** 2)
         phi_total = float(np.sum(huber_vec))
         phi_prone = float(np.sum(huber_vec[is_prone])) if has_prone else phi_total
-        return phi_total, phi_prone, V
+        return phi_total, phi_prone, V, hot_flux_unit
 
-    phi_zero, phi_prone_zero, v_zero = eval_k(0.0)
+    phi_zero, phi_prone_zero, v_zero, _ = eval_k(0.0)
     best_k = 0.0
     min_phi = phi_zero
     best_phi_prone = phi_prone_zero
@@ -1453,8 +1567,14 @@ def scan_absorption(
         kf = float(k)
         if kf <= 0.0:
             continue
-        phi, phi_prone_k, v_k = eval_k(kf)
-        if not _is_valid_absorbing_zones(v_k, base_weights_opt, coolest_idx_opt):
+        phi, phi_prone_k, v_k, hot_flux_k = eval_k(kf)
+        if not _is_valid_absorbing_zones(
+            v_k,
+            base_weights_opt,
+            coolest_idx_opt,
+            hot_flux_unit=hot_flux_k,
+            cool_flux_unit=cool_flux_unit_m3,
+        ):
             continue
         if phi < min_phi:
             min_phi = phi
@@ -1483,6 +1603,207 @@ def scan_absorption(
     return best_k, flags
 
 
+def select_physical_two_zone_with_absorption(
+    A_thin_dict: Dict[str, np.ndarray],
+    y_thin_dict: Dict[str, np.ndarray],
+    sigma_thin_dict: Dict[str, np.ndarray],
+    w_family: np.ndarray,
+    dictionary: Dict[str, np.ndarray],
+    all_sub_bins: List[List[int]],
+    prone_mask: List[bool],
+    spectral_response: np.ndarray,
+    y_all_dict: Dict[str, np.ndarray],
+    sigma_all_dict: Dict[str, np.ndarray],
+    te_grid: List[float],
+    ne_grid: List[float],
+    num_zones: int = 2,
+    max_hot_te_ev: float = 1.5,
+    top_k_states: int = 6,
+    c_huber: float = 1.345,
+) -> Tuple[np.ndarray, float, bool, float]:
+    """Jointly select physical 2-zone (hot, cool) states and self-absorption k in [0, 8].
+
+    Excludes unphysical Te > max_hot_te_ev states, ranks active NNLS states by emitted
+    flux, and evaluates all valid (Te_hot > Te_cool) pairs from the top <= 6 states
+    (<= 15 pairs) jointly with k_abs so scan_absorption is not trapped by a greedy k=0 cut.
+    """
+    n_states = len(w_family)
+    n_ne = len(ne_grid) if len(ne_grid) > 0 else 1
+
+    def _state_te(idx: int) -> float:
+        return float(te_grid[idx // n_ne]) if te_grid else 1.0
+
+    # Restrict candidate weights to Te <= max_hot_te_ev
+    w_phys = np.asarray(w_family, dtype=np.float64).copy()
+    for j in range(n_states):
+        if _state_te(j) > float(max_hot_te_ev) + 1e-9:
+            w_phys[j] = 0.0
+
+    # Baseline greedy reduction on thin sub-bins (provides fallback and zoneReductionPenalty)
+    base_reduced, base_penalty = reduce_zones_to_num_zones(
+        A_thin_dict, y_thin_dict, w_phys, num_zones=num_zones, sigma_dict=sigma_thin_dict
+    )
+
+    if num_zones < 2 or not all_sub_bins or not dictionary:
+        return base_reduced, 0.0, False, base_penalty
+
+    # Compute emitted flux per state across family materials (combining thin NNLS
+    # support with all-ROI NNLS support so families whose thin ROIs are weak/sparse,
+    # e.g. Aluminium IR lines, still include states active on strong UV/visible ROIs).
+    mat_order = sorted(A_thin_dict.keys())
+    col_flux = np.zeros(n_states, dtype=np.float64)
+    for m in mat_order:
+        A_m = np.asarray(A_thin_dict[m], dtype=np.float64)
+        col_flux += np.sum(np.maximum(A_m, 0.0), axis=0)
+    emitted_flux = col_flux * np.maximum(w_phys, 0.0)
+
+    active_states = [
+        int(j) for j in range(n_states)
+        if w_phys[j] > 0.0 and emitted_flux[j] > 1e-6 * max(float(np.sum(emitted_flux)), 1e-30)
+    ]
+    active_states.sort(key=lambda j: emitted_flux[j], reverse=True)
+    max_pool = max(2, int(top_k_states))
+    top_states = active_states[:max_pool]
+
+    # Augment candidate pool with up to 3 top states from an all-ROI physical solve
+    # when all_sub_bins has strictly more coverage than thin ROIs.
+    if y_all_dict and sigma_all_dict and len(all_sub_bins) > 0:
+        A_all_pool: Dict[str, np.ndarray] = {}
+        resp_vec = (
+            np.asarray(spectral_response, dtype=np.float64)
+            if spectral_response is not None
+            else None
+        )
+        all_col_flux = np.zeros(n_states, dtype=np.float64)
+        for m in mat_order:
+            if m not in dictionary or m not in y_all_dict:
+                continue
+            D_m = np.asarray(dictionary[m], dtype=np.float64)
+            r_m = resp_vec if resp_vec is not None else np.ones(D_m.shape[0], dtype=np.float64)
+            A_am = np.zeros((len(all_sub_bins), n_states), dtype=np.float64)
+            for b_i, sb in enumerate(all_sub_bins):
+                sb_arr = np.asarray(sb, dtype=np.int64)
+                A_am[b_i, :] = np.sum(D_m[sb_arr, :] * r_m[sb_arr, np.newaxis], axis=0)
+            A_all_pool[m] = A_am
+            all_col_flux += np.sum(np.maximum(A_am, 0.0), axis=0)
+        if A_all_pool:
+            w_all_phys, _ = solve_family_plasma(
+                A_all_pool,
+                {m: y_all_dict[m] for m in A_all_pool},
+                sigma_dict={m: sigma_all_dict[m] for m in A_all_pool},
+                te_grid=te_grid,
+                ne_grid=ne_grid,
+                te_max=max_hot_te_ev,
+            )
+            all_flux = all_col_flux * np.maximum(w_all_phys, 0.0)
+            tot_all_flux = max(float(np.sum(all_flux)), 1e-30)
+            all_active = [
+                int(j) for j in range(n_states)
+                if w_all_phys[j] > 0.0 and all_flux[j] > 1e-6 * tot_all_flux
+            ]
+            all_active.sort(key=lambda j: all_flux[j], reverse=True)
+            merged_pool: List[int] = []
+            for s_idx in all_active[:3]:
+                if s_idx not in merged_pool:
+                    merged_pool.append(s_idx)
+                    if w_phys[s_idx] <= 0.0:
+                        w_phys[s_idx] = float(w_all_phys[s_idx])
+            for s_idx in active_states:
+                if len(merged_pool) >= max_pool:
+                    break
+                if s_idx not in merged_pool:
+                    merged_pool.append(s_idx)
+            top_states = merged_pool[:max_pool]
+            col_flux = np.where(all_col_flux > col_flux, all_col_flux, col_flux)
+
+    # Form all valid (hot_idx, cool_idx) pairs with Te_hot > Te_cool (<= 15 pairs)
+    pairs: List[Tuple[int, int]] = []
+    for i in range(len(top_states)):
+        for k_i in range(i + 1, len(top_states)):
+            s1, s2 = top_states[i], top_states[k_i]
+            t1, t2 = _state_te(s1), _state_te(s2)
+            if abs(t1 - t2) < 1e-9:
+                continue
+            hot_idx, cool_idx = (s1, s2) if t1 > t2 else (s2, s1)
+            pairs.append((hot_idx, cool_idx))
+
+    if not pairs:
+        return base_reduced, 0.0, False, base_penalty
+
+    has_prone = any(bool(p) for p in prone_mask)
+
+    best_phi = float("inf")
+    best_weights = base_reduced.copy()
+    best_k = 0.0
+    best_k_flag = False
+
+    # Evaluate each (hot, cool) pair jointly with k in [0, 8] (or k=0 if no prone sub-bins)
+    k_grid_eval = np.linspace(0.0, 8.0, 81) if has_prone else np.array([0.0], dtype=np.float64)
+    for hot_idx, cool_idx in pairs:
+        seed_w = np.zeros(n_states, dtype=np.float64)
+        seed_w[hot_idx] = max(float(w_phys[hot_idx]), 1e-12)
+        seed_w[cool_idx] = max(float(w_phys[cool_idx]), 1e-12)
+
+        k_sel, k_flag_p, w_upd, phi_p, v_zero = scan_absorption(
+            dictionary=dictionary,
+            sub_bins=all_sub_bins,
+            spectral_response=spectral_response,
+            y_dict=y_all_dict,
+            sigma_dict=sigma_all_dict,
+            reduced_weights=seed_w,
+            coolest_state_idx=int(cool_idx),
+            prone_mask=prone_mask,
+            k_grid=k_grid_eval,
+            c_huber=c_huber,
+            return_weights=True,
+            return_phi=True,
+        )
+        # When k_sel == 0, apply v_zero to seed_w so the pair uses its exact joint Huber-IRLS weights
+        if k_sel <= 0.0:
+            cand_w = np.zeros(n_states, dtype=np.float64)
+            cand_w[hot_idx] = seed_w[hot_idx] * float(v_zero[0])
+            cand_w[cool_idx] = seed_w[cool_idx] * float(v_zero[1])
+        else:
+            cand_w = w_upd
+
+        # Prune candidate weights strictly by emitted flux fraction > 1e-6
+        cand_flux = col_flux * np.maximum(cand_w, 0.0)
+        tot_cand_flux = float(np.sum(cand_flux))
+        if tot_cand_flux <= 0.0:
+            continue
+        cand_w = np.where((cand_w > 0.0) & (cand_flux > 1e-6 * tot_cand_flux), cand_w, 0.0)
+        if np.sum(cand_w > 0.0) == 0:
+            continue
+        # If pruning dropped one zone to 0, k_absorption cannot apply to a single zone
+        if np.sum(cand_w > 0.0) < 2:
+            k_sel = 0.0
+            k_flag_p = False
+
+        if phi_p < best_phi:
+            best_phi = phi_p
+            best_weights = cand_w.copy()
+            best_k = float(k_sel)
+            best_k_flag = bool(k_flag_p)
+
+    # Compute zoneReductionPenalty on thin sub-bins cleanly against full w_phys
+    def _eval_thin_huber(w_vec: np.ndarray) -> float:
+        phi_val = 0.0
+        for m in mat_order:
+            A_m = np.asarray(A_thin_dict[m], dtype=np.float64)
+            y_m = np.asarray(y_thin_dict[m], dtype=np.float64)
+            sig_m = np.maximum(np.asarray(sigma_thin_dict[m], dtype=np.float64), 1e-6)
+            pred_m = A_m @ w_vec
+            u = np.abs((y_m - pred_m) / sig_m)
+            phi_val += float(np.sum(np.where(u <= c_huber, 0.5 * u ** 2, c_huber * u - 0.5 * c_huber ** 2)))
+        return phi_val
+
+    phi_full_thin = max(_eval_thin_huber(w_phys), 1e-12)
+    phi_best_thin = _eval_thin_huber(best_weights)
+    red_penalty = max(1.0, float(phi_best_thin / phi_full_thin))
+
+    return best_weights, best_k, best_k_flag, red_penalty
+
+
 def compute_family_scales_and_sharing_penalty(
     material_scales: Any,
     phi_family: Any = None,
@@ -1508,6 +1829,7 @@ def compute_family_scales_and_sharing_penalty(
         nz_indices_kw = kwargs.get("nz_indices")
         te_grid = kwargs.get("te_grid")
         ne_grid = kwargs.get("ne_grid")
+        scale_mode = str(kwargs.get("scale_mode", "wls")).lower()
 
         use_rte = (
             k_absorption > 0.0
@@ -1530,7 +1852,7 @@ def compute_family_scales_and_sharing_penalty(
             else:
                 nz_sorted = list(nz_raw)
             v_total = float(sum(reduced_weights[idx] for idx in nz_sorted))
-            if v_total > 1e-12 and len(nz_sorted) >= 2:
+            if v_total > 0.0 and len(nz_sorted) >= 2:
                 for z_i, idx in enumerate(nz_sorted):
                     te_v = float(te_grid[idx // n_ne]) if (te_grid is not None and len(te_grid) > 0) else float(len(nz_sorted) - z_i)
                     ne_v = float(ne_grid[idx % n_ne]) if (ne_grid is not None and len(ne_grid) > 0) else 1.0e17
@@ -1573,10 +1895,20 @@ def compute_family_scales_and_sharing_penalty(
             else:
                 pred_m = A_m @ reduced_weights
 
-            inv_var = 1.0 / (sig_m ** 2)
-            num = float(np.sum(y_m * pred_m * inv_var))
-            den = float(np.sum((pred_m ** 2) * inv_var))
-            alpha_m = float(num / max(den, 1e-12))
+            if scale_mode == "ols":
+                active_ols = pred_m > 1e-12
+                if np.any(active_ols):
+                    num = float(np.sum(y_m[active_ols] * pred_m[active_ols]))
+                    den = float(np.sum(pred_m[active_ols] ** 2))
+                else:
+                    num = float(np.sum(y_m * pred_m))
+                    den = float(np.sum(pred_m ** 2))
+                alpha_m = float(num / max(den, 1e-30)) if den > 1e-30 else 0.0
+            else:
+                inv_var = 1.0 / (sig_m ** 2)
+                num = float(np.sum(y_m * pred_m * inv_var))
+                den = float(np.sum((pred_m ** 2) * inv_var))
+                alpha_m = float(num / max(den, 1e-12))
             mat_scales[m] = alpha_m
             u_mat = (y_m - alpha_m * pred_m) / sig_m
             phi_mats[m] = float(0.5 * np.sum(u_mat ** 2))

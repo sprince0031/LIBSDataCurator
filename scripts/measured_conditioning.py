@@ -21,7 +21,7 @@ import pandas as pd
 from scipy.ndimage import grey_opening
 
 
-DEFAULT_MORPHOLOGICAL_SE_SIZE = 65
+DEFAULT_MORPHOLOGICAL_SE_SIZE = 45
 
 
 @dataclass

@@ -198,6 +198,7 @@ def mock_wave2_dataset(tmp_path):
         ("Ferritic_Stainless_Steel", "470", {"C": 0.153, "Mn": 0.235, "Cr": 17.68, "Ni": 0.369, "Fe": "#"}),
         ("Ferritic_Stainless_Steel", "471", {"C": 0.095, "Mn": 0.417, "Cr": 23.85, "Ni": 0.96, "Fe": "#"}),
         ("Ferritic_Stainless_Steel", "472", {"C": 0.227, "Mn": 1.020, "Cr": 15.82, "Ni": 1.95, "Fe": "#"}),
+        ("Ferritic_Stainless_Steel", "473", {"C": 0.190, "Mn": 0.650, "Cr": 14.50, "Ni": 0.85, "Fe": "#"}),
         ("Phosphor_Bronze", "551", {"Sn": 8.92, "Pb": 0.79, "Ni": 0.76, "Cu": 87.4, "Fe": 0.20}),
         ("Phosphor_Bronze", "552", {"Sn": 9.78, "Pb": 0.63, "Ni": 0.56, "Cu": 87.7, "Fe": 0.10}),
         ("Phosphor_Bronze", "553", {"Sn": 10.80, "Pb": 0.47, "Ni": 0.44, "Cu": 87.0, "Fe": 0.056}),
@@ -256,8 +257,8 @@ def mock_wave2_dataset(tmp_path):
             pt_csv = mat_dir / f"LSA_pt{pt_idx}.csv"
             df_pt.to_csv(pt_csv, sep=";", index=False)
 
-        # Synthetic master_dataset rows (2 rows per grade, uncalibrated 555/556 slightly off to verify split)
-        synth_scale = 1.0 if name not in ("555", "556") else 0.92
+        # Synthetic master_dataset rows (2 rows per grade, uncalibrated 473/556 slightly off to verify split)
+        synth_scale = 1.0 if name not in ("473", "556") else 0.92
         synth_spec = _build_synthetic_peak_spectrum(wls, resolved, scale=synth_scale)
         comp_str = ";".join(f"{el}-{resolved.get(el, 0.0):.4f}" for el in sorted(resolved)) + "_1.000_1.000e+17"
         for _ in range(2):
@@ -447,7 +448,7 @@ def test_split_point_csvs_and_linear_scaling_edge_cases():
 
 
 def test_synthetic_split_metrics_and_canonical_parity(mock_wave2_dataset):
-    """TRACK-CORE-04: Emit calibration_points (1-4), heldout_point_5, and uncalibrated_grades (555, 556)."""
+    """TRACK-CORE-04: Emit calibration_points (1-4), heldout_point_5, and uncalibrated_grades (473, 556)."""
     ds = mock_wave2_dataset
     report = generate_synthetic_match_report(
         measured_dir=ds["measured_dir"],
@@ -468,9 +469,9 @@ def test_synthetic_split_metrics_and_canonical_parity(mock_wave2_dataset):
     p5_mats = set(splits["heldout_point_5"]["perMaterial"].keys())
     uncal_mats = set(splits["uncalibrated_grades"]["perMaterial"].keys())
 
-    assert calib_mats == {"469", "470", "471", "472", "551", "552", "553"}
-    assert p5_mats == {"469", "470", "471", "472", "551", "552", "553"}
-    assert uncal_mats == {"555", "556"}
+    assert calib_mats == {"469", "470", "471", "472", "551", "552", "553", "555"}
+    assert p5_mats == {"469", "470", "471", "472", "551", "552", "553", "555"}
+    assert uncal_mats == {"473", "556"}
 
     expected_keys = {"rmse", "mae", "nrmse_max", "r2", "pearson_r2", "cosine_similarity", "reduced_chi2"}
     for split_name in ("calibration_points", "heldout_point_5", "uncalibrated_grades"):

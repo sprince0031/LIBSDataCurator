@@ -105,7 +105,7 @@ def test_conditioned_material_exposes_preprocessed_point_means_and_num_steady_sh
     assert cond.num_steady_shots == 32
     assert set(cond.preprocessed_point_means.keys()) == set(cond.point_means.keys())
     for pt_name, raw_pt in cond.point_means.items():
-        expected_pre = apply_morphological_baseline(raw_pt, se_size=65)
+        expected_pre = apply_morphological_baseline(raw_pt, se_size=45)
         np.testing.assert_allclose(cond.preprocessed_point_means[pt_name], expected_pre, atol=1e-12)
         assert np.all(cond.preprocessed_point_means[pt_name] >= 0.0)
 
@@ -927,16 +927,16 @@ def test_compute_family_calibration_stats_masks_saturated_channels(tmp_path: Pat
 
 
 def test_structuring_element_alignment_and_manifest_resolution(tmp_path: Path) -> None:
-    """H3: Default SE=65 without 55 floor, and condition_material checks baselineCorrectionParams first."""
+    """H3: Default SE=45 without 55 floor, and condition_material checks baselineCorrectionParams first."""
     import json
     import scripts.gpu_calibration_engine as gce
     from scripts.measured_conditioning import apply_morphological_baseline, condition_material
 
-    assert gce.DEFAULT_MORPHOLOGICAL_STRUCT_SIZE == 65
+    assert gce.DEFAULT_MORPHOLOGICAL_STRUCT_SIZE == 45
 
     mpath_def = tmp_path / "m_def.json"
     mpath_def.write_text(json.dumps({}), encoding="utf-8")
-    assert gce.GpuLibsCalibrationEngine(str(mpath_def)).struct_size == 65
+    assert gce.GpuLibsCalibrationEngine(str(mpath_def)).struct_size == 45
 
     mpath_small = tmp_path / "m_small.json"
     mpath_small.write_text(
@@ -1624,6 +1624,197 @@ def test_scan_absorption_activates_k_with_scale_compensated_joint_refit() -> Non
     assert best_k == pytest.approx(k_true, abs=0.1)
     assert k_flag is False
     np.testing.assert_allclose(updated_w, true_w, rtol=1e-6, atol=1e-6)
+
+
+def test_flux_relative_zone_pruning_preserves_nist_scale_small_weights() -> None:
+    """AI-1: Flux-relative pruning must NOT wipe out real NIST-scale weights (~1e-7) while dropping ghost zones."""
+    from scripts.roi_joint_calibration import reduce_zones_to_num_zones
+
+    # Realistic NIST-scale A (~1e9) where true weights are ~3e-7 and ~1e-7, plus a ghost state at ~1e-15
+    A = np.array(
+        [
+            [1.0e9, 0.2e9, 0.5e9],
+            [0.3e9, 1.2e9, 0.5e9],
+            [0.8e9, 0.6e9, 0.5e9],
+            [0.4e9, 0.9e9, 0.5e9],
+        ],
+        dtype=np.float64,
+    )
+    w_true = np.array([3.5e-7, 1.5e-7, 0.0], dtype=np.float64)
+    y = A @ w_true
+    sig = np.full(4, 10.0, dtype=np.float64)
+    w_init = np.array([3.5e-7, 1.5e-7, 1.0e-15], dtype=np.float64)
+
+    reduced, penalty = reduce_zones_to_num_zones({"Al": A}, {"Al": y}, w_init, num_zones=2, sigma_dict={"Al": sig})
+    assert np.count_nonzero(reduced) == 2
+    assert reduced[0] == pytest.approx(3.5e-7, rel=1e-4)
+    assert reduced[1] == pytest.approx(1.5e-7, rel=1e-4)
+    assert reduced[2] == 0.0
+    assert penalty == pytest.approx(1.0, abs=1e-4)
+
+
+def test_run_joint_solver_family_scoped_rois_converges_across_starts() -> None:
+    """AI-2/AI-3: Family-scoped rois_by_family avoids cross-family contamination and converges all 3 starts."""
+    from scripts.measured_conditioning import ConditionedMaterial
+    from scripts.roi_catalogue import RoiWindow
+    from scripts.roi_joint_calibration import run_joint_solver
+
+    n_ch = 200
+    det_wl = np.linspace(350.0, 850.0, n_ch)
+    te_grid = [0.6, 0.9, 1.2]
+    ne_grid = [1e17]
+    # True response rises smoothly 3x across wavelength
+    true_log_r = np.linspace(-0.55, 0.55, n_ch)
+    true_log_r -= np.mean(true_log_r)
+    true_r = np.exp(true_log_r)
+
+    # Family A emits on even ROI bands; Family B emits on odd ROI bands (with huge unmodeled lines on A's bands!)
+    rois_a, rois_b = [], []
+    D_a = np.zeros((n_ch, 3), dtype=np.float64)
+    D_b = np.zeros((n_ch, 3), dtype=np.float64)
+    for idx, ch0 in enumerate(range(10, 185, 20)):
+        sb = [ch0, ch0 + 1, ch0 + 2, ch0 + 3]
+        if idx % 2 == 0:
+            D_a[sb[1], 1] = 2000.0
+            D_a[sb[2], 2] = 1200.0
+            rois_a.append(
+                RoiWindow(
+                    roi_id=f"A_{idx}", min_nm=float(det_wl[sb[0]]), max_nm=float(det_wl[sb[-1]]),
+                    channel_indices=sb, sub_bins=[sb], self_absorption_prone=False,
+                    used_in_response_fit=True, dominant_element="Fe", family="FamA",
+                )
+            )
+        else:
+            D_b[sb[1], 1] = 2500.0
+            D_b[sb[2], 0] = 1000.0
+            rois_b.append(
+                RoiWindow(
+                    roi_id=f"B_{idx}", min_nm=float(det_wl[sb[0]]), max_nm=float(det_wl[sb[-1]]),
+                    channel_indices=sb, sub_bins=[sb], self_absorption_prone=False,
+                    used_in_response_fit=True, dominant_element="Cu", family="FamB",
+                )
+            )
+
+    y_a = true_r * (D_a @ np.array([0.0, 1.0, 0.3]))
+    y_b = true_r * (D_b @ np.array([0.4, 1.0, 0.0]))
+    # Inject foreign-band signal in A (at B's channels) that would poison unscoped Cartesian product
+    for r in rois_b:
+        y_a[r.channel_indices] = 50000.0
+
+    def _cond(y: np.ndarray) -> ConditionedMaterial:
+        return ConditionedMaterial(
+            wavelengths=det_wl,
+            mean_spectrum=y.copy(),
+            preprocessed_mean=y.copy(),
+            sigma_mean=np.full(n_ch, 5.0),
+            lit_mask=np.ones(n_ch, dtype=bool),
+            dark_level=0.0,
+            num_steady_shots=50,
+            point_means={"p1": y.copy()},
+            discarded_shots_per_point={"p1": 0},
+            preprocessed_point_means={"p1": y.copy()},
+            valid_mask=np.ones(n_ch, dtype=bool),
+        )
+
+    res = run_joint_solver(
+        rois=rois_a + rois_b,
+        rois_by_family={"FamA": rois_a, "FamB": rois_b},
+        dictionary={"MA": D_a, "MB": D_b},
+        conditioned={"MA": _cond(y_a), "MB": _cond(y_b)},
+        detector_wavelengths=det_wl,
+        material_families={"MA": "FamA", "MB": "FamB"},
+        te_grid=te_grid,
+        ne_grid=ne_grid,
+        mu_r=1.5,
+        initial_k=8,
+        min_k=6,
+    )
+    assert res.response_restart_spread < 0.10
+    # Objective must be monotonically non-increasing
+    for t in range(1, len(res.history_phi)):
+        assert res.history_phi[t] <= res.history_phi[t - 1] + 1e-6
+
+
+def test_ols_scale_mode_immune_to_low_count_wing_dominance() -> None:
+    """AI-4: scale_mode='ols' avoids 1/sigma^2 low-count wing-bin collapse while preserving default wls mode."""
+    from scripts.roi_joint_calibration import compute_family_scales_and_sharing_penalty
+
+    # 3 peak bins with true scale=2.0, plus 1 tiny wing bin (Y=10, P=100, sig=1.0 -> massive 1/sig^2 leverage)
+    A_m = np.array([[1000.0], [2000.0], [3000.0], [100.0]], dtype=np.float64)
+    y_m = np.array([2000.0, 4000.0, 6000.0, 10.0], dtype=np.float64)
+    sig_m = np.array([200.0, 400.0, 600.0, 1.0], dtype=np.float64)
+    w_red = np.array([1.0], dtype=np.float64)
+
+    res_wls = compute_family_scales_and_sharing_penalty({"M1": A_m}, {"M1": y_m}, w_red, sigma_dict={"M1": sig_m}, scale_mode="wls")
+    res_ols = compute_family_scales_and_sharing_penalty({"M1": A_m}, {"M1": y_m}, w_red, sigma_dict={"M1": sig_m}, scale_mode="ols")
+    assert res_wls["scaleFactor"] < 0.25  # wing bin dominates WLS
+    assert res_ols["scaleFactor"] == pytest.approx(2.0, abs=0.02)
+
+
+def test_select_physical_two_zone_with_absorption_excludes_high_te_and_recovers_k() -> None:
+    """AI-6: Physical 2-zone + joint k search excludes Te > 1.5 eV and recovers k_abs > 0."""
+    from scripts.forward_model import PlasmaZoneSpec, apply_multi_zone_rte, apply_response_and_scale
+    from scripts.roi_joint_calibration import select_physical_two_zone_with_absorption
+
+    rng = np.random.default_rng(77)
+    n_ch = 80
+    resp = np.ones(n_ch, dtype=np.float64)
+    sub_bins = [list(range(i, i + 4)) for i in range(0, 64, 4)]
+    thin_sbs = sub_bins[:12]
+    prone_mask = [b >= 12 for b in range(len(sub_bins))]
+
+    te_grid = [0.6, 1.1, 2.0]
+    ne_grid = [1e17]
+    D = np.zeros((n_ch, 3), dtype=np.float64)
+    for b in range(12):
+        sb = sub_bins[b]
+        D[sb[1], 1] = rng.uniform(1500.0, 2800.0)
+        D[sb[1], 0] = rng.uniform(60.0, 140.0)
+        D[sb[1], 2] = rng.uniform(200.0, 400.0)
+    for b in range(12, 16):
+        sb = sub_bins[b]
+        D[sb[1], 1] = rng.uniform(3500.0, 5000.0)
+        D[sb[1], 0] = rng.uniform(2000.0, 3000.0)
+        D[sb[1], 2] = 50.0
+
+    k_true = 2.5
+    true_w = np.array([0.5, 1.5, 0.0], dtype=np.float64)
+    v_tot = float(np.sum(true_w))
+    zones = [
+        PlasmaZoneSpec(te=1.1, ne=1e17, volume_fraction=float(true_w[1] / v_tot), k_absorption=0.0),
+        PlasmaZoneSpec(te=0.6, ne=1e17, volume_fraction=float(true_w[0] / v_tot), k_absorption=k_true),
+    ]
+    i_rad = apply_multi_zone_rte([D[:, 1], D[:, 0]], zones)
+    y_full = apply_response_and_scale(i_rad, resp, v_tot, emission_scale="absolute")
+    y_all = np.array([float(np.sum(y_full[sb])) for sb in sub_bins], dtype=np.float64)
+    y_thin = y_all[:12]
+    A_thin = np.array([np.sum(D[sb, :], axis=0) for sb in thin_sbs], dtype=np.float64)
+    sig_all = np.full(len(sub_bins), 10.0, dtype=np.float64)
+    sig_thin = sig_all[:12]
+
+    # Seed w_family with high-Te state 2 (Te=2.0 eV) present to verify te_max=1.5 excludes it
+    w_init = np.array([0.4, 1.2, 2.0], dtype=np.float64)
+    best_w, best_k, k_flag, _ = select_physical_two_zone_with_absorption(
+        A_thin_dict={"M1": A_thin},
+        y_thin_dict={"M1": y_thin},
+        sigma_thin_dict={"M1": sig_thin},
+        w_family=w_init,
+        dictionary={"M1": D},
+        all_sub_bins=sub_bins,
+        prone_mask=prone_mask,
+        spectral_response=resp,
+        y_all_dict={"M1": y_all},
+        sigma_all_dict={"M1": sig_all},
+        te_grid=te_grid,
+        ne_grid=ne_grid,
+        num_zones=2,
+        max_hot_te_ev=1.5,
+    )
+    assert best_w[2] == 0.0  # Te=2.0 eV excluded
+    assert best_k == pytest.approx(k_true, abs=0.1)
+    assert k_flag is False
+    np.testing.assert_allclose(best_w[:2], true_w[:2], rtol=1e-5, atol=1e-5)
+
 
 
 
