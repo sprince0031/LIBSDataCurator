@@ -1,0 +1,8 @@
+{
+  "track_id": "ablation_cli_flags_20261206",
+  "type": "feature",
+  "status": "new",
+  "created_at": "2026-12-06T15:08:00Z",
+  "updated_at": "2026-12-06T15:08:00Z",
+  "description": "Add orthogonal ablation CLI flags --no-spectral-response (-nsr) and --no-self-absorption (-nsa) to the synthetic LIBS generation flow"
+}
