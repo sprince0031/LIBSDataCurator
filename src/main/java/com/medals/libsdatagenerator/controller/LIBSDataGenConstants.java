@@ -173,6 +173,12 @@ public class LIBSDataGenConstants {
     public static final String CMD_OPT_NO_TWO_ZONE_SHORT = "ntz";
     public static final String CMD_OPT_NO_TWO_ZONE_LONG = "no-two-zone";
     public static final String CMD_OPT_NO_TWO_ZONE_DESC = "Disable two-zone plasma parameter processing from instrument profile and directly use input Te, Ne.";
+    public static final String CMD_OPT_NO_SPECTRAL_RESPONSE_SHORT = "nsr";
+    public static final String CMD_OPT_NO_SPECTRAL_RESPONSE_LONG = "no-spectral-response";
+    public static final String CMD_OPT_NO_SPECTRAL_RESPONSE_DESC = "Disable spectralResponse R(lambda) multiplication from instrument profile (ablation mode; keeps wavelength grid and scaleFactor).";
+    public static final String CMD_OPT_NO_SELF_ABSORPTION_SHORT = "nsa";
+    public static final String CMD_OPT_NO_SELF_ABSORPTION_LONG = "no-self-absorption";
+    public static final String CMD_OPT_NO_SELF_ABSORPTION_DESC = "Force kAbsorption = 0 across all plasma zones to disable RTE self-absorption (ablation mode).";
 
     // Cmdline options for instrument profile calibration
     public static final String CMD_OPT_INPUT_SHORT = "i";

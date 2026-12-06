@@ -59,6 +59,8 @@ public class UserInputConfig {
     public String materialGrade;
     public String materialType;
     public boolean twoZone;
+    public boolean noSpectralResponse;
+    public boolean noSelfAbsorption;
     public boolean injectResiduals;
     public double residualsProbability;
     public String instrumentName;
@@ -102,6 +104,8 @@ public class UserInputConfig {
 
         this.materialGrade = null;
         this.materialType = null;
+        this.noSpectralResponse = false;
+        this.noSelfAbsorption = false;
         this.injectResiduals = false;
         this.residualsProbability = 0.30;
         this.instrumentName = LIBSDataGenConstants.SYNTH_GEN_FLOW;
@@ -169,6 +173,8 @@ public class UserInputConfig {
         this.materialGrade = cmd.getOptionValue(LIBSDataGenConstants.CMD_OPT_MATERIAL_GRADE_NAME_SHORT, null);
         this.materialType = cmd.getOptionValue(LIBSDataGenConstants.CMD_OPT_MATERIAL_TYPE_SHORT, null);
         this.twoZone = !cmd.hasOption(LIBSDataGenConstants.CMD_OPT_NO_TWO_ZONE_SHORT);
+        this.noSpectralResponse = cmd.hasOption(LIBSDataGenConstants.CMD_OPT_NO_SPECTRAL_RESPONSE_SHORT);
+        this.noSelfAbsorption = cmd.hasOption(LIBSDataGenConstants.CMD_OPT_NO_SELF_ABSORPTION_SHORT);
         this.injectResiduals = cmd.hasOption(LIBSDataGenConstants.CMD_OPT_INJECT_RESIDUALS_SHORT);
         this.residualsProbability = Double.parseDouble(cmd.getOptionValue(LIBSDataGenConstants.CMD_OPT_RESIDUALS_PROB_SHORT, "0.30"));
     }

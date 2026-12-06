@@ -63,4 +63,64 @@ public class CmdlineParserUtilTest {
         assertFalse(config.injectResiduals);
         assertEquals(0.30, config.residualsProbability, 1e-6);
     }
+
+    @Test
+    @DisplayName("Forward generator defaults noSpectralResponse and noSelfAbsorption to false")
+    void testForwardGeneratorAblationFlagsDefaults() {
+        UserInputConfig defaultConfig = new UserInputConfig();
+        assertFalse(defaultConfig.noSpectralResponse);
+        assertFalse(defaultConfig.noSelfAbsorption);
+
+        String[] args = {"-c", "Fe-98,C-2"};
+        CommandLine cmd = parserUtil.parseCommandLineArgsForLIBSGeneration(args);
+        assertNotNull(cmd);
+        assertFalse(cmd.hasOption("nsr"));
+        assertFalse(cmd.hasOption("nsa"));
+
+        UserInputConfig config = new UserInputConfig(cmd);
+        assertFalse(config.noSpectralResponse);
+        assertFalse(config.noSelfAbsorption);
+    }
+
+    @Test
+    @DisplayName("Forward generator parses short -nsr and -nsa ablation flags individually and combined")
+    void testForwardGeneratorAblationShortFlags() {
+        CommandLine cmdNsr = parserUtil.parseCommandLineArgsForLIBSGeneration(
+                new String[]{"-c", "Fe-98,C-2", "-nsr"});
+        assertNotNull(cmdNsr);
+        UserInputConfig cfgNsr = new UserInputConfig(cmdNsr);
+        assertTrue(cfgNsr.noSpectralResponse);
+        assertFalse(cfgNsr.noSelfAbsorption);
+
+        CommandLine cmdNsa = parserUtil.parseCommandLineArgsForLIBSGeneration(
+                new String[]{"-c", "Fe-98,C-2", "-nsa"});
+        assertNotNull(cmdNsa);
+        UserInputConfig cfgNsa = new UserInputConfig(cmdNsa);
+        assertFalse(cfgNsa.noSpectralResponse);
+        assertTrue(cfgNsa.noSelfAbsorption);
+
+        CommandLine cmdAll = parserUtil.parseCommandLineArgsForLIBSGeneration(
+                new String[]{"-c", "Fe-98,C-2", "-mt", "Ferritic_Stainless_Steel", "-mg", "469",
+                        "-ntz", "-nsr", "-nsa", "-v", "-vm", "2", "-n", "10", "-sd", "42"});
+        assertNotNull(cmdAll);
+        UserInputConfig cfgAll = new UserInputConfig(cmdAll);
+        assertFalse(cfgAll.twoZone);
+        assertTrue(cfgAll.noSpectralResponse);
+        assertTrue(cfgAll.noSelfAbsorption);
+        assertTrue(cfgAll.performVariations);
+    }
+
+    @Test
+    @DisplayName("Forward generator parses long --no-spectral-response and --no-self-absorption flags")
+    void testForwardGeneratorAblationLongFlags() {
+        CommandLine cmd = parserUtil.parseCommandLineArgsForLIBSGeneration(
+                new String[]{"-c", "Fe-98,C-2", "--no-spectral-response", "--no-self-absorption"});
+        assertNotNull(cmd);
+        assertTrue(cmd.hasOption("nsr"));
+        assertTrue(cmd.hasOption("nsa"));
+
+        UserInputConfig config = new UserInputConfig(cmd);
+        assertTrue(config.noSpectralResponse);
+        assertTrue(config.noSelfAbsorption);
+    }
 }

@@ -193,6 +193,18 @@ public class CmdlineParserUtil {
                 false,
                 LIBSDataGenConstants.CMD_OPT_NO_TWO_ZONE_DESC);
 
+        // Specify NOT to apply spectralResponse R(lambda) from instrument profile (ablation mode)
+        options.addOption(LIBSDataGenConstants.CMD_OPT_NO_SPECTRAL_RESPONSE_SHORT,
+                LIBSDataGenConstants.CMD_OPT_NO_SPECTRAL_RESPONSE_LONG,
+                false,
+                LIBSDataGenConstants.CMD_OPT_NO_SPECTRAL_RESPONSE_DESC);
+
+        // Specify NOT to apply self-absorption kAbsorption in multi-zone RTE combination (ablation mode)
+        options.addOption(LIBSDataGenConstants.CMD_OPT_NO_SELF_ABSORPTION_SHORT,
+                LIBSDataGenConstants.CMD_OPT_NO_SELF_ABSORPTION_LONG,
+                false,
+                LIBSDataGenConstants.CMD_OPT_NO_SELF_ABSORPTION_DESC);
+
         // Individual material grade name (for single composition mode)
         options.addOption(LIBSDataGenConstants.CMD_OPT_MATERIAL_GRADE_NAME_SHORT,
                 LIBSDataGenConstants.CMD_OPT_MATERIAL_GRADE_NAME_LONG,
