@@ -11,12 +11,12 @@
 - [x] Task: Conductor - User Manual Verification 'Phase 1: CLI Option Constants, Parser Registration & UserInputConfig' (Protocol in `workflow.md`)
 
 ## Phase 2: Forward Synthesis Ablation Logic in `LIBSDataService`
-- [~] Task: Implement non-mutating `-nsa` and `-nsr` synthesis overrides in `LIBSDataService`
-  - [ ] Write failing JUnit 5 tests in `src/test/java/com/medals/libsdatagenerator/service/LIBSDataServiceAblationTest.java` covering default parity, `-nsr` unity response + non-mutation, `-nsa` optically thin superposition + non-mutation, combined `-nsr` + `-nsa` + `-ntz` (`A0`), and multi-variation (`-v -vm 2`) consistency
-  - [ ] Run `mvn test -Dtest=LIBSDataServiceAblationTest` to confirm Red phase failure
-  - [ ] Extract a package-private synthesis helper in `src/main/java/com/medals/libsdatagenerator/service/LIBSDataService.java` (`synthesizeZonesWithAblationFlags(...)`) using `new PlasmaZone(zone)` copy-with-zero-`kAbsorption` when `config.noSelfAbsorption` is true and passing `null` spectral response when `config.noSpectralResponse` is true
-  - [ ] Add `INFO` logging in `LIBSDataService` when `-nsr` and/or `-nsa` overrides are active
-  - [ ] Run `mvn test` across the full Java test suite to confirm Green phase pass with zero regressions
+- [x] Task: Implement non-mutating `-nsa` and `-nsr` synthesis overrides in `LIBSDataService` (`ec81007`)
+  - [x] Write failing JUnit 5 tests in `src/test/java/com/medals/libsdatagenerator/service/LIBSDataServiceAblationTest.java` covering default parity, `-nsr` unity response + non-mutation, `-nsa` optically thin superposition + non-mutation, combined `-nsr` + `-nsa` + `-ntz` (`A0`), and multi-variation (`-v -vm 2`) consistency
+  - [x] Run `mvn test -Dtest=LIBSDataServiceAblationTest` to confirm Red phase failure
+  - [x] Extract a package-private synthesis helper in `src/main/java/com/medals/libsdatagenerator/service/LIBSDataService.java` (`synthesizeZonesWithAblationFlags(...)`) using `new PlasmaZone(zone)` copy-with-zero-`kAbsorption` when `config.noSelfAbsorption` is true and passing `null` spectral response when `config.noSpectralResponse` is true
+  - [x] Add `INFO` logging in `LIBSDataService` when `-nsr` and/or `-nsa` overrides are active
+  - [x] Run `mvn test` across the full Java test suite to confirm Green phase pass with zero regressions
 - [ ] Task: Conductor - User Manual Verification 'Phase 2: Forward Synthesis Ablation Logic in LIBSDataService' (Protocol in `workflow.md`)
 
 ## Phase 3: Batch Script Documentation & Final Integration Verification
