@@ -374,18 +374,13 @@ public class LIBSDataService {
                         }
                         fetchedZoneSpectra.add(zoneSpectrum);
                     }
-                    double[] combinedSpectrum = SpectrumUtils.combineNZones(fetchedZoneSpectra, plasmaZones);
-                    double finotelloBeta = instrumentProfile != null ? instrumentProfile.getFinotelloNoiseBeta() : 0.0;
-                    String emissionScale = (instrumentProfile != null && instrumentProfile.getEmissionScale() != null)
-                            ? instrumentProfile.getEmissionScale()
-                            : "absolute";
-                    double[] finalCounts = SpectrumUtils.applyInstrumentResponseAndNoise(
-                            combinedSpectrum,
-                            instrumentProfile != null ? instrumentProfile.getSpectralResponse() : null,
+                    double[] finalCounts = synthesizeZonesWithAblationFlags(
+                            fetchedZoneSpectra,
+                            plasmaZones,
+                            instrumentProfile,
                             scaleFactor,
-                            finotelloBeta,
-                            new Random(),
-                            emissionScale
+                            config,
+                            new Random()
                     );
                     List<Double> scaledSpectrum = new ArrayList<>();
                     for (double val : finalCounts) {
@@ -442,8 +437,60 @@ public class LIBSDataService {
         }
     }
 
+    /**
+     * Combines fetched zone spectra and applies instrument response, scaling, and optional noise,
+     * honoring ablation overrides ({@code -nsa} / {@code -nsr}) without mutating the loaded
+     * {@link InstrumentProfile} or original {@link PlasmaZone} instances.
+     */
+    double[] synthesizeZonesWithAblationFlags(
+            List<double[]> fetchedZoneSpectra,
+            List<PlasmaZone> plasmaZones,
+            InstrumentProfile instrumentProfile,
+            double scaleFactor,
+            UserInputConfig config,
+            Random noiseRng) {
+        boolean disableSelfAbsorption = config != null && config.noSelfAbsorption;
+        boolean disableSpectralResponse = config != null && config.noSpectralResponse;
+
+        List<PlasmaZone> effectiveZones;
+        if (disableSelfAbsorption) {
+            effectiveZones = new ArrayList<>(plasmaZones.size());
+            for (PlasmaZone zone : plasmaZones) {
+                PlasmaZone copy = new PlasmaZone(zone);
+                copy.setKAbsorption(0.0);
+                effectiveZones.add(copy);
+            }
+        } else {
+            effectiveZones = plasmaZones;
+        }
+
+        double[] combinedSpectrum = SpectrumUtils.combineNZones(fetchedZoneSpectra, effectiveZones);
+        double finotelloBeta = instrumentProfile != null ? instrumentProfile.getFinotelloNoiseBeta() : 0.0;
+        String emissionScale = (instrumentProfile != null && instrumentProfile.getEmissionScale() != null)
+                ? instrumentProfile.getEmissionScale()
+                : "absolute";
+        double[] activeSpectralResponse = (!disableSpectralResponse && instrumentProfile != null)
+                ? instrumentProfile.getSpectralResponse()
+                : null;
+
+        return SpectrumUtils.applyInstrumentResponseAndNoise(
+                combinedSpectrum,
+                activeSpectralResponse,
+                scaleFactor,
+                finotelloBeta,
+                noiseRng,
+                emissionScale
+        );
+    }
+
     public void generateDataset(List<MaterialGrade> materialGrades, UserInputConfig config,
                                 InstrumentProfile instrumentProfile) throws Exception {
+
+        if (config != null && (config.noSpectralResponse || config.noSelfAbsorption)) {
+            logger.info(String.format(
+                    "Ablation mode active: noSpectralResponse (-nsr)=%s, noSelfAbsorption (-nsa)=%s, twoZone=%s",
+                    config.noSpectralResponse, config.noSelfAbsorption, config.twoZone));
+        }
 
         // Initialise instrument profile with single default plasma zone if no config file present
         if (instrumentProfile ==  null) {
