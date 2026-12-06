@@ -57,8 +57,8 @@ excluded_materials: List[str] = [
 #   "-o", "<path>"         : Custom output path for instrument profile JSON
 calibrate_args: List[str] = [
     "-in", "LSA",
-    "-z", "2"
-    # "-d"
+    "-z", "2",
+    "-res", "3000"
 ]
 
 # Set to True to preview commands without executing calibrate.bat.
@@ -78,7 +78,7 @@ REPO_ROOT = SCRIPT_DIR.parent
 
 DEFAULT_JSON_PATH = REPO_ROOT / "data" / "reference" / "reference_compositions.json"
 DEFAULT_DATA_DIR = REPO_ROOT / "data" / "LSA" / "Medals_Samples_Feb26"
-DEFAULT_CALIBRATE_BAT = REPO_ROOT / "build" / "release-package" / "bin" / "calibrate.bat"
+DEFAULT_CALIBRATE_BAT = REPO_ROOT / "build" / "release-package" / "bin" / f"calibrate.{'bat' if os.name == 'nt' else 'sh'}"
 
 
 # ==============================================================================
