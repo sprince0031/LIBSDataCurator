@@ -186,4 +186,15 @@ class LIBSDataServiceAblationTest {
             assertEquals(origCoolK, variedZones.get(1).getKAbsorption(), 1e-12);
         }
     }
+
+    @Test
+    @DisplayName("-nsa with null plasmaZones delegates to combineNZones IllegalArgumentException rather than NPE")
+    void testNoSelfAbsorptionNullZonesThrowsIllegalArgumentException() {
+        UserInputConfig config = new UserInputConfig();
+        config.noSelfAbsorption = true;
+
+        assertThrows(IllegalArgumentException.class, () ->
+                service.synthesizeZonesWithAblationFlags(
+                        zoneSpectra, null, profile, scaleFactor, config, new Random(42L)));
+    }
 }

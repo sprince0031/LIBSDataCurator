@@ -453,7 +453,7 @@ public class LIBSDataService {
         boolean disableSpectralResponse = config != null && config.noSpectralResponse;
 
         List<PlasmaZone> effectiveZones;
-        if (disableSelfAbsorption) {
+        if (disableSelfAbsorption && plasmaZones != null) {
             effectiveZones = new ArrayList<>(plasmaZones.size());
             for (PlasmaZone zone : plasmaZones) {
                 PlasmaZone copy = new PlasmaZone(zone);
