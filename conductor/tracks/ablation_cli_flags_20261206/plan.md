@@ -19,9 +19,9 @@
   - [x] Run `mvn test` across the full Java test suite to confirm Green phase pass with zero regressions
 - [x] Task: Conductor - User Manual Verification 'Phase 2: Forward Synthesis Ablation Logic in LIBSDataService' (Protocol in `workflow.md`)
 
-## Phase 3: Batch Script Documentation & Final Integration Verification
+## Phase 3: Batch Script Documentation & Final Integration Verification [checkpoint: 7f118bd]
 - [x] Task: Document ablation flags and per-arm `-o` usage in `scripts/batch_nist_pull.py` (`65b4a4d`)
   - [x] Update the `run_args` header comments in `scripts/batch_nist_pull.py` to document `-nsr`, `-nsa`, the 6-arm ablation matrix (`A0`–`A5`), and the requirement to use a dedicated `-o data/ablation/<arm>` directory (without `-na`) per batch run
   - [x] Run `python3 scripts/batch_nist_pull.py --dry-run --only 469` to confirm script syntax and default behavior remain intact
   - [x] Run full `mvn test` suite and confirm `build/release-package/conf/instrument_profile.json` is untouched
-- [ ] Task: Conductor - User Manual Verification 'Phase 3: Batch Script Documentation & Final Integration Verification' (Protocol in `workflow.md`)
+- [x] Task: Conductor - User Manual Verification 'Phase 3: Batch Script Documentation & Final Integration Verification' (Protocol in `workflow.md`)
