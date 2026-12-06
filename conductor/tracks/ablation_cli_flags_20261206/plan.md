@@ -1,6 +1,6 @@
 # Implementation Plan: Physics Ablation CLI Flags (`-nsr` / `-nsa`)
 
-## Phase 1: CLI Option Constants, Parser Registration & `UserInputConfig`
+## Phase 1: CLI Option Constants, Parser Registration & `UserInputConfig` [checkpoint: 1fad0a6]
 - [x] Task: Implement `-nsr` (`--no-spectral-response`) and `-nsa` (`--no-self-absorption`) CLI parsing and configuration flags (`ee1dce3`)
   - [x] Write failing JUnit 5 tests in `src/test/java/com/medals/libsdatagenerator/util/CmdlineParserUtilTest.java` verifying short/long option parsing, default `false` values on `UserInputConfig()` and `UserInputConfig(cmd)`, and combined flag parsing (`-ntz -nsr -nsa -c ... -mt ... -mg ... -v -vm 2`)
   - [x] Run `mvn test -Dtest=CmdlineParserUtilTest` to confirm Red phase failure
@@ -8,10 +8,10 @@
   - [x] Register both no-arg boolean options in `src/main/java/com/medals/libsdatagenerator/util/CmdlineParserUtil.java` alongside `-ntz`
   - [x] Add `public boolean noSpectralResponse` and `public boolean noSelfAbsorption` (default `false`) to `src/main/java/com/medals/libsdatagenerator/model/UserInputConfig.java` and wire `cmd.hasOption(...)`
   - [x] Run `mvn test -Dtest=CmdlineParserUtilTest` to confirm Green phase pass and verify `--help` formatting
-- [ ] Task: Conductor - User Manual Verification 'Phase 1: CLI Option Constants, Parser Registration & UserInputConfig' (Protocol in `workflow.md`)
+- [x] Task: Conductor - User Manual Verification 'Phase 1: CLI Option Constants, Parser Registration & UserInputConfig' (Protocol in `workflow.md`)
 
 ## Phase 2: Forward Synthesis Ablation Logic in `LIBSDataService`
-- [ ] Task: Implement non-mutating `-nsa` and `-nsr` synthesis overrides in `LIBSDataService`
+- [~] Task: Implement non-mutating `-nsa` and `-nsr` synthesis overrides in `LIBSDataService`
   - [ ] Write failing JUnit 5 tests in `src/test/java/com/medals/libsdatagenerator/service/LIBSDataServiceAblationTest.java` covering default parity, `-nsr` unity response + non-mutation, `-nsa` optically thin superposition + non-mutation, combined `-nsr` + `-nsa` + `-ntz` (`A0`), and multi-variation (`-v -vm 2`) consistency
   - [ ] Run `mvn test -Dtest=LIBSDataServiceAblationTest` to confirm Red phase failure
   - [ ] Extract a package-private synthesis helper in `src/main/java/com/medals/libsdatagenerator/service/LIBSDataService.java` (`synthesizeZonesWithAblationFlags(...)`) using `new PlasmaZone(zone)` copy-with-zero-`kAbsorption` when `config.noSelfAbsorption` is true and passing `null` spectral response when `config.noSpectralResponse` is true
