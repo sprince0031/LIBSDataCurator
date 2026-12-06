@@ -17,8 +17,3 @@ This file tracks all major tracks for the project. Each track has its own detail
 - [x] **Track: TRACK-CORE-01 — Unify Canonical Spectral Metric & Preprocessing Contract in LIBSDataCurator**
 *Link: [./tracks/canonical_metric_contract_20261125/index.md](./tracks/canonical_metric_contract_20261125/index.md)*
 
----
-
-- [x] **Track: Physics Ablation CLI Flags (`-nsr` / `-nsa`) for Synthetic LIBS Generation**
-*Link: [./tracks/ablation_cli_flags_20261206/index.md](./tracks/ablation_cli_flags_20261206/index.md)*
-
