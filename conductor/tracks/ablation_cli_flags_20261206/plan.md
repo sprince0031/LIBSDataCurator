@@ -25,3 +25,6 @@
   - [x] Run `python3 scripts/batch_nist_pull.py --dry-run --only 469` to confirm script syntax and default behavior remain intact
   - [x] Run full `mvn test` suite and confirm `build/release-package/conf/instrument_profile.json` is untouched
 - [x] Task: Conductor - User Manual Verification 'Phase 3: Batch Script Documentation & Final Integration Verification' (Protocol in `workflow.md`)
+
+## Phase: Review Fixes
+- [x] Task: Apply review suggestions (`f59fd4c`)
