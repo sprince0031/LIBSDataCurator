@@ -56,7 +56,20 @@ excluded_materials: List[str] = [
 #   "-sd", "<seed>"         : RNG seed for reproducible variations
 #   "-d"                    : Enable debug mode (shows selenium browser)
 #   "-nip"                  : Disable instrument profile configuration
-#   "-ntz"                  : Disable two-zone plasma model
+#   "-ntz"                  : Disable two-zone plasma model (uses -te, -ne; keeps grid & R(lambda))
+#   "-nsr"                  : Disable spectralResponse R(lambda) multiplication (ablation; R(lambda)=1)
+#   "-nsa"                  : Force kAbsorption = 0 across all plasma zones (ablation; optically thin)
+#
+# Physics Ablation Study (6-Arm Matrix on shared 2048-ch grid & R=3000):
+#   IMPORTANT: Pass a dedicated empty output folder `-o data/ablation/<arm>` per run.
+#   Do NOT pass `-na` (--no-append) inside `run_args`, or each material will overwrite the previous one.
+#     A0 (1-zone LTE baseline):        ["-ntz", "-nsr", "-te", "1.0", "-ne", "1e17", "-o", "data/ablation/A0_1zone_lte"]
+#     A1 (1-zone LTE + R(lambda)):     ["-ntz", "-te", "1.0", "-ne", "1e17", "-o", "data/ablation/A1_1zone_sr"]
+#     A2 (2-zone thin LTE, no R):      ["-nsa", "-nsr", "-o", "data/ablation/A2_2zone_thin_nosr"]
+#     A3 (2-zone + RTE, no R):         ["-nsr", "-o", "data/ablation/A3_2zone_rte_nosr"]
+#     A4 (2-zone thin LTE + R):        ["-nsa", "-o", "data/ablation/A4_2zone_thin_sr"]
+#     A5 (Full calibrated model):      ["-o", "data/ablation/A5_full_model"]
+#   (Append `"-v", "-vm", "2", "-n", "40", "-sd", "42"` to any arm for stochastic Te/Ne ensembles.)
 run_args: List[str] = [
     # Uncomment or add flags as needed, for example:
     "-res", "3000",
