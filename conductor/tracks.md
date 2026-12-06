@@ -19,6 +19,6 @@ This file tracks all major tracks for the project. Each track has its own detail
 
 ---
 
-- [~] **Track: Physics Ablation CLI Flags (`-nsr` / `-nsa`) for Synthetic LIBS Generation**
+- [x] **Track: Physics Ablation CLI Flags (`-nsr` / `-nsa`) for Synthetic LIBS Generation**
 *Link: [./tracks/ablation_cli_flags_20261206/index.md](./tracks/ablation_cli_flags_20261206/index.md)*
 
